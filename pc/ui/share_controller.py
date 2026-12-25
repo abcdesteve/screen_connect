@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import ctypes
 import logging
+import threading
+import time
 
 from adb import inject_android_keycode
 from models import ImeMode
@@ -61,6 +63,10 @@ class ShareController:
         self._android_editable_focus = False
         self._cursor_x = 0.0
         self._cursor_y = 0.0
+        self._last_rect_refresh = 0.0
+        self._poll_stop = threading.Event()
+        self._poll_thread: threading.Thread | None = None
+        self._mouse_lock = threading.Lock()
         self._tracker = ShareWindowTracker(
             host,
             fps=settings.share_window_fps,
@@ -114,9 +120,11 @@ class ShareController:
         # Start streaming any Windows apps dragged onto the virtual screen
         self._tracker.start(self._vdd_rect)
         self._sync_cross_state()
+        self._start_cursor_poller()
         return True
 
     def leave(self) -> None:
+        self._stop_cursor_poller()
         if self._on_tablet:
             self._host.send_json({"t": "cross", "to": "pc"})
         self._tracker.stop()
@@ -125,6 +133,35 @@ class ShareController:
         self._android_editable_focus = False
         if self._on_ime_proxy_toggle:
             self._on_ime_proxy_toggle(False)
+
+    def _start_cursor_poller(self) -> None:
+        """60Hz GetCursorPos safety poller so cursor crossover works reliably even
+        on mixed-DPI setups or when Windows temporarily suppresses WH_MOUSE_LL."""
+        self._stop_cursor_poller()
+        self._poll_stop.clear()
+
+        def _poll() -> None:
+            last_pt = (-99999, -99999)
+            pt = _POINT()
+            while not self._poll_stop.wait(0.016):
+                if self._vdd is None:
+                    break
+                if user32.GetCursorPos(ctypes.byref(pt)):
+                    cur = (int(pt.x), int(pt.y))
+                    if cur != last_pt:
+                        last_pt = cur
+                        self.on_mouse("move", cur[0], cur[1], 0)
+
+        self._poll_thread = threading.Thread(
+            target=_poll, daemon=True, name="share-cursor-poll"
+        )
+        self._poll_thread.start()
+
+    def _stop_cursor_poller(self) -> None:
+        self._poll_stop.set()
+        t, self._poll_thread = self._poll_thread, None
+        if t is not None and t.is_alive():
+            t.join(timeout=0.5)
 
     def reset(self) -> None:
         self.leave()
@@ -162,13 +199,26 @@ class ShareController:
 
     # ---- PC mouse / keyboard routing ----------------------------------------
     def on_mouse(self, name: str, x: float, y: float, delta: int = 0) -> None:
+        with self._mouse_lock:
+            self._on_mouse_locked(name, x, y, delta)
+
+    def _on_mouse_locked(self, name: str, x: float, y: float, delta: int = 0) -> None:
         if self._vdd is None:
             return
         self._cursor_x, self._cursor_y = x, y
+
+        # Periodically sync actual OS VDD coordinates in case Windows moved/repositioned
+        # the virtual monitor (e.g. multi-monitor topology shift or user Display Settings).
+        now = time.monotonic()
+        if now - self._last_rect_refresh >= 1.5:
+            self._last_rect_refresh = now
+            self._refresh_vdd_rect_from_os()
+
         pos = self._resolve(x, y)
         if pos is None:
             if self._on_tablet:
                 self._on_tablet = False
+                log.info("share: cursor returned to PC (%.0f, %.0f)", x, y)
                 self._host.send_json({"t": "cross", "to": "pc"})
                 self._update_ime_proxy()
             return
@@ -178,12 +228,15 @@ class ShareController:
         if self._point_hits_vdd_window(x, y):
             if self._on_tablet:
                 self._on_tablet = False
+                log.info("share: cursor entered Windows app on VDD (%.0f, %.0f)", x, y)
                 self._host.send_json({"t": "cross", "to": "pc"})
                 self._update_ime_proxy()
             return
 
         if not self._on_tablet:
             self._on_tablet = True
+            log.info("share: cursor crossed -> Android at (%.0f, %.0f) norm=(%.3f, %.3f) vdd=%s",
+                     x, y, pos[0], pos[1], self._vdd_rect)
             self._host.send_json({"t": "cross", "to": "tablet"})
             self._update_ime_proxy()
 
@@ -259,16 +312,40 @@ class ShareController:
         ny = min(1.0, max(0.0, (y - oy) / h))
         return nx, ny
 
+    def _refresh_vdd_rect_from_os(self) -> None:
+        if self._vdd is None:
+            return
+        try:
+            from virtual_display import device
+            dev = None
+            if self._vdd.driver_index is not None:
+                dev = device.find_vdd_display_by_driver_index(self._vdd.driver_index)
+            if dev is None:
+                attached = device.attached_vdd_displays()
+                if attached:
+                    dev = attached[0]
+            if dev is not None and dev.width > 0 and dev.height > 0:
+                new_rect = (dev.x, dev.y, dev.width, dev.height)
+                if new_rect != self._vdd_rect:
+                    log.info("share: VDD rect synced from OS %s -> %s", self._vdd_rect, new_rect)
+                    self._vdd_rect = new_rect
+                    self._tracker.update_vdd_rect(new_rect)
+        except Exception:
+            pass
+
     def _placement(self) -> tuple[int, int]:
         try:
             from virtual_display import device, vdd
             real = [
                 d for d in device.list_displays()
-                if d.attached and vdd.VDD_DISPLAY_ID not in d.device_id.upper()
+                if d.attached
+                and vdd.VDD_DISPLAY_ID not in d.device_id.upper()
+                and "PARSEC" not in d.name.upper()
             ]
-            primary = next((d for d in real if d.primary), real[0] if real else None)
-            if primary is not None:
-                return (primary.x + primary.width, primary.y)
+            if real:
+                primary = next((d for d in real if d.primary), real[0])
+                rightmost_x = max(d.x + d.width for d in real)
+                return (rightmost_x, primary.y)
         except Exception as exc:
             log.debug("primary monitor lookup failed: %s", exc)
         return (0, 0)

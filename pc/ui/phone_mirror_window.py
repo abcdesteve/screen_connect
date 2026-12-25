@@ -124,7 +124,7 @@ class _AndroidCastDecoder:
             try:
                 pkt = av.Packet(payload)
                 for frame in codec.decode(pkt):
-                    rgb = frame.to_ndarray(format="rgb24")
+                    rgb = np.ascontiguousarray(frame.to_ndarray(format="rgb24"))
                     fh, fw = rgb.shape[:2]
                     if (fw, fh) != last_dims:
                         last_dims = (fw, fh)
@@ -493,7 +493,13 @@ class PhoneMirrorWindow(QWidget):
         self._canvas.clear_image()
 
     def _on_frame_bg(self, rgb: np.ndarray, w: int, h: int) -> None:
-        qimg = QImage(rgb.data, w, h, w * 3, QImage.Format.Format_RGB888).copy()
+        # Ensure C-contiguous buffer! FFmpeg pads linesize to 32-byte alignment
+        # (e.g. 858*3=2574 -> stride 2592), which causes PySide6 QImage(rgb.data)
+        # to raise BufferError: underlying buffer is not C-contiguous!
+        rgb_c = np.ascontiguousarray(rgb)
+        qimg = QImage(
+            rgb_c.data, w, h, int(rgb_c.strides[0]), QImage.Format.Format_RGB888
+        ).copy()
         self._frame_ready.emit(qimg)
 
     def _on_meta_ui(self, name: str, w: int, h: int) -> None:

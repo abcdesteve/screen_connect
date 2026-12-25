@@ -362,14 +362,19 @@ def nearest_supported_mode(modes: list[tuple[int, int, int]],
     if not modes:
         return None
 
+    want_landscape = width >= height
+
     def key(m):
         mw, mh, mhz = m
         exact = (mw, mh) == (width, height)
+        # Never pick a portrait mode for a landscape request (or vice versa),
+        # because ChangeDisplaySettingsEx(orientation=0) rejects portrait modes with DISP_CHANGE_BADMODE (-2)!
+        orient_mismatch = 0 if ((mw >= mh) == want_landscape) else 1
         aspect = abs(mw / mh - width / height) if mh else 0.0
         # a mode smaller than the target forces cropping: rank it last
         # within its aspect class
         deficit = max(0, width * height - mw * mh)
-        return (0 if exact else 1, aspect, deficit,
+        return (0 if exact else 1, orient_mismatch, aspect, deficit,
                 abs((mhz or 0) - (hz or 0)))
 
     return min(modes, key=key)

@@ -114,7 +114,11 @@ class VirtualDisplaySession:
 
         # Resolve driver-supported landscape mode (Parsec VDD exposes landscape
         # modes natively; portrait is applied via DMDO_90 rotation right after).
-        supported = device.supported_modes(dev.device)
+        # Normalize EnumDisplaySettingsExW entries to landscape (max, min) because
+        # if the VDD remembers a prior portrait orientation, EnumDisplaySettingsExW
+        # returns swapped (h, w) pairs that fail set_mode(..., orientation=0).
+        raw_supported = device.supported_modes(dev.device)
+        supported = [(max(w, h), min(w, h), hz) for w, h, hz in raw_supported]
         target_w, target_h, target_hz = base_w, base_h, self.hz
         if supported and (base_w, base_h) not in {(w, h) for w, h, _ in supported}:
             nearest = device.nearest_supported_mode(supported, base_w, base_h, self.hz)

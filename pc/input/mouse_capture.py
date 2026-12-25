@@ -7,6 +7,7 @@ window - the mouse lib reports no INJECTED flag, so we time-filter.
 """
 from __future__ import annotations
 
+import ctypes
 import logging
 import threading
 
@@ -14,6 +15,20 @@ import mouse
 from mouse import ButtonEvent, MoveEvent, WheelEvent
 
 log = logging.getLogger("screenconnect.input.mouse_capture")
+
+_user32 = ctypes.windll.user32
+
+
+class _POINT(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
+
+def _cursor_pos(fallback_x: int, fallback_y: int) -> tuple[int, int]:
+    """Read DPI-aware physical virtual-desktop cursor coordinates."""
+    pt = _POINT()
+    if _user32.GetCursorPos(ctypes.byref(pt)):
+        return int(pt.x), int(pt.y)
+    return fallback_x, fallback_y
 
 EVENT_MOVE = "move"
 EVENT_NAMES = {
@@ -76,9 +91,19 @@ class MouseMonitor(threading.Thread):
             if isinstance(event, WheelEvent):
                 # lib normalizes by (WHEEL_DELTA * 2^16); restore notches
                 delta = round(event.delta * 65536)
-                self._on_event("wheel", self._last_x, self._last_y, delta)
+                cx, cy = _cursor_pos(self._last_x, self._last_y)
+                self._last_x, self._last_y = cx, cy
+                self._on_event("wheel", cx, cy, delta)
+            elif isinstance(event, MoveEvent):
+                # Use DPI-aware GetCursorPos so mixed-DPI monitors (e.g. 200% laptop + 100% VDD)
+                # always match EnumDisplaySettingsExW physical coordinates!
+                cx, cy = _cursor_pos(int(event.x), int(event.y))
+                self._last_x, self._last_y = cx, cy
+                self._on_event(name, cx, cy, 0)
             else:
-                self._last_x, self._last_y = event.x, event.y
-                self._on_event(name, event.x, event.y, 0)
-        except Exception:
-            pass  # never break the hook chain because of our own handler
+                # ButtonEvent in boppreh/mouse has NO .x / .y attributes!
+                cx, cy = _cursor_pos(self._last_x, self._last_y)
+                self._last_x, self._last_y = cx, cy
+                self._on_event(name, cx, cy, 0)
+        except Exception as exc:
+            log.debug("mouse hook handler err: %s", exc)

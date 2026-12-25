@@ -415,29 +415,55 @@ def _clamp_to_virtual_screen(x: float, y: float) -> tuple[int, int]:
     return px, py
 
 
-def _build_touch_info(frame: int, ev, win_id: int, state_type: str, is_primary: bool) -> POINTER_TOUCH_INFO:
+def _build_touch_info(
+    frame: int,
+    ev,
+    win_id: int,
+    state_type: str,
+    is_primary: bool,
+    *,
+    legacy: bool = False,
+) -> POINTER_TOUCH_INFO:
     px, py = _clamp_to_virtual_screen(ev.x, ev.y)
     ti = POINTER_TOUCH_INFO()
     pi = ti.pointerInfo
     pi.pointerType = PT_TOUCH
     pi.pointerId = win_id
-    pi.frameId = frame
-    pi.ptPixelLocation.x = pi.ptPixelLocationRaw.x = px
-    pi.ptPixelLocation.y = pi.ptPixelLocationRaw.y = py
+    pi.ptPixelLocation.x = px
+    pi.ptPixelLocation.y = py
 
-    flags = POINTER_FLAG_CONFIDENCE
-    if is_primary:
-        flags |= POINTER_FLAG_PRIMARY
-    if state_type == "down":
-        flags |= POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT
-    elif state_type == "move":
-        flags |= POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT
-    elif state_type == "up":
-        flags |= POINTER_FLAG_UP
-    elif state_type == "cancel":
-        flags |= POINTER_FLAG_UP | POINTER_FLAG_CANCELED
+    # CRITICAL MSDN rule for InjectTouchInput (legacy non-admin API):
+    #   - frameId, ptPixelLocationRaw, rcContactRaw MUST be 0
+    #   - POINTER_FLAG_PRIMARY and POINTER_FLAG_CONFIDENCE are FORBIDDEN (err=87)!
+    # Only InjectSyntheticPointerInput allows frameId / PRIMARY / CONFIDENCE / Raw.
+    if legacy:
+        if state_type == "down":
+            flags = POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT
+        elif state_type == "move":
+            flags = POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT
+        elif state_type == "up":
+            flags = POINTER_FLAG_UP
+        elif state_type == "cancel":
+            flags = POINTER_FLAG_UP | POINTER_FLAG_CANCELED
+        else:
+            flags = POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT
     else:
-        flags |= POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT
+        pi.frameId = frame
+        pi.ptPixelLocationRaw.x = px
+        pi.ptPixelLocationRaw.y = py
+        flags = POINTER_FLAG_CONFIDENCE
+        if is_primary:
+            flags |= POINTER_FLAG_PRIMARY
+        if state_type == "down":
+            flags |= POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT
+        elif state_type == "move":
+            flags |= POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT
+        elif state_type == "up":
+            flags |= POINTER_FLAG_UP
+        elif state_type == "cancel":
+            flags |= POINTER_FLAG_UP | POINTER_FLAG_CANCELED
+        else:
+            flags |= POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT
     pi.pointerFlags = flags
 
     # Contact rectangle MUST enclose (px, py)
@@ -445,7 +471,8 @@ def _build_touch_info(frame: int, ev, win_id: int, state_type: str, is_primary: 
     half_w = max(2, int(size[0] / 2)) if (size and size[0] > 0) else 4
     half_h = max(2, int(size[1] / 2)) if (size and size[1] > 0) else 4
     ti.rcContact = RECT(px - half_w, py - half_h, px + half_w, py + half_h)
-    ti.rcContactRaw = RECT(px - half_w, py - half_h, px + half_w, py + half_h)
+    if not legacy:
+        ti.rcContactRaw = RECT(px - half_w, py - half_h, px + half_w, py + half_h)
     ti.touchMask = TOUCH_MASK_CONTACTAREA
 
     pressure = max(0, min(1024, int(getattr(ev, "pressure", 0.0) * 1024)))
@@ -528,8 +555,12 @@ class PenInjector:
                 self._touch_dev = h_touch
                 log.info("Native Windows synthetic touchscreen device created (PT_TOUCH)")
             else:
-                log.warning("CreateSyntheticPointerDevice(PT_TOUCH) failed (err=%d)",
-                            ctypes.get_last_error())
+                err = ctypes.get_last_error()
+                log.info(
+                    "CreateSyntheticPointerDevice(PT_TOUCH) unavailable (err=%d, normal without UIAccess/Admin); "
+                    "using native InitializeTouchInjection",
+                    err,
+                )
 
             h_pen = user32.CreateSyntheticPointerDevice(
                 PT_PEN, 1, POINTER_FEEDBACK_DEFAULT
@@ -538,8 +569,12 @@ class PenInjector:
                 self._pen_dev = h_pen
                 log.info("Native Windows Ink synthetic pen device created (PT_PEN)")
             else:
-                log.warning("CreateSyntheticPointerDevice(PT_PEN) failed (err=%d)",
-                            ctypes.get_last_error())
+                err = ctypes.get_last_error()
+                log.info(
+                    "CreateSyntheticPointerDevice(PT_PEN) unavailable (err=%d); "
+                    "stylus will fall back to touch injection",
+                    err,
+                )
 
         if self._touch_dev is None:
             if user32.InitializeTouchInjection(self.MAX_CONTACTS, POINTER_FEEDBACK_DEFAULT):
@@ -640,8 +675,9 @@ class PenInjector:
         # Build Win32 POINTER_TOUCH_INFO structs for all contacts in this frame
         ordered = list(frame_states.values())[: self.MAX_CONTACTS]
         primary_wid = ordered[0][0]
+        use_legacy = self._touch_dev is None
         touch_infos = [
-            _build_touch_info(frame, ev, wid, st, wid == primary_wid)
+            _build_touch_info(frame, ev, wid, st, wid == primary_wid, legacy=use_legacy)
             for wid, ev, st in ordered
         ]
 

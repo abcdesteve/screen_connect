@@ -257,6 +257,9 @@ class ScrcpyHost:
             # Connect video socket, then control socket
             self._video_sock = self._connect_with_retry(self._local_port, expect_dummy=True)
             self._ctrl_sock = self._connect_with_retry(self._local_port, expect_dummy=False)
+            # Clear connect timeout so an idle/static phone screen never times out!
+            self._video_sock.settimeout(None)
+            self._ctrl_sock.settimeout(5.0)
 
             # scrcpy v5+ stream opening:
             #   - 64 bytes device name (UTF-8, NUL-padded)
@@ -276,6 +279,8 @@ class ScrcpyHost:
             PACKET_FLAG_CONFIG = 1 << 62
 
             config_buf = b""
+            decoded_frames = 0
+            decode_err_count = 0
             while not self._stop.is_set():
                 # Every scrcpy v5+ video message begins with a 12-byte header:
                 #  - Session Meta (bit 63 set): >III (flags, width, height), 0 payload bytes
@@ -304,24 +309,27 @@ class ScrcpyHost:
                 if is_config:
                     config_buf = payload
                     continue
-                data = config_buf + payload if config_buf else payload
-                if config_buf:
-                    config_buf = b""
+                # Prepend cached SPS/PPS on IDR/first frame; decode directly without
+                # ctx.parse() so single-frame MediaCodec AUs never stall in parser buffer.
+                is_key = bool(pts_flags & (1 << 61))
+                data = (config_buf + payload) if (config_buf and (decoded_frames == 0 or is_key)) else payload
                 try:
-                    packets = ctx.parse(data)
-                    if not packets:
-                        packets = [av.Packet(data)]
-                    for pkt in packets:
-                        for frame in ctx.decode(pkt):
-                            rgb = frame.to_ndarray(format="rgb24")
-                            fh, fw = rgb.shape[0], rgb.shape[1]
-                            if (fw, fh) != (self.video_w, self.video_h):
-                                self.video_w, self.video_h = fw, fh
-                                if self._on_meta:
-                                    self._on_meta(self.device_name, fw, fh)
-                            self._on_frame(rgb, fw, fh)
+                    pkt = av.Packet(data)
+                    for frame in ctx.decode(pkt):
+                        rgb = np.ascontiguousarray(frame.to_ndarray(format="rgb24"))
+                        fh, fw = rgb.shape[0], rgb.shape[1]
+                        decoded_frames += 1
+                        if decoded_frames == 1:
+                            log.info("scrcpy first video frame decoded: %dx%d", fw, fh)
+                        if (fw, fh) != (self.video_w, self.video_h):
+                            self.video_w, self.video_h = fw, fh
+                            if self._on_meta:
+                                self._on_meta(self.device_name, fw, fh)
+                        self._on_frame(rgb, fw, fh)
                 except Exception as dec_err:
-                    log.debug("scrcpy decode frame err: %s", dec_err)
+                    decode_err_count += 1
+                    if decode_err_count <= 5 or decode_err_count % 60 == 0:
+                        log.warning("scrcpy decode/render frame err (#%d): %s", decode_err_count, dec_err)
         except Exception as exc:
             if not self._stop.is_set():
                 log.error("scrcpy session failed: %s", exc)

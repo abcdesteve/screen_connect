@@ -767,11 +767,14 @@ class MainWindow(FluentWindow):
             from virtual_display import device, vdd
             real = [
                 d for d in device.list_displays()
-                if d.attached and vdd.VDD_DISPLAY_ID not in d.device_id.upper()
+                if d.attached
+                and vdd.VDD_DISPLAY_ID not in d.device_id.upper()
+                and "PARSEC" not in d.name.upper()
             ]
-            primary = next((d for d in real if d.primary), real[0] if real else None)
-            if primary is not None:
-                return (primary.x + primary.width, primary.y)
+            if real:
+                primary = next((d for d in real if d.primary), real[0])
+                rightmost_x = max(d.x + d.width for d in real)
+                return (rightmost_x, primary.y)
         except Exception:
             pass
         return (0, 0)

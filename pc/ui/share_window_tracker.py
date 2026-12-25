@@ -39,6 +39,7 @@ dwmapi = ctypes.WinDLL("dwmapi", use_last_error=True)
 DWMWA_EXTENDED_FRAME_BOUNDS = 9
 DWMWA_CLOAKED = 14
 GWL_EXSTYLE = -20
+WS_EX_TRANSPARENT = 0x00000020
 WS_EX_TOOLWINDOW = 0x00000080
 WS_EX_NOACTIVATE = 0x08000000
 PW_RENDERFULLCONTENT = 0x00000002
@@ -147,7 +148,7 @@ def enumerate_vdd_windows(
         if not user32.IsWindowVisible(hwnd) or user32.IsIconic(hwnd):
             return True
         exstyle = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
-        if exstyle & WS_EX_TOOLWINDOW:
+        if exstyle & (WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT):
             return True
         if _is_cloaked(hwnd):
             return True
