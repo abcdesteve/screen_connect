@@ -1,98 +1,48 @@
-# 传输协议 v2（PC ↔ Android 平板）
+# ScreenConnect 传输与控制协议 v3（双串流协议 + 五模式）
 
-WebSocket：**PC 为服务端**（`websockets` asyncio，默认端口 8765），**平板主动连接 PC**；
-PC 只做发现（广播/候选地址），连接由平板发起。二进制帧 = 视频；文本帧 = JSON 控制消息。
+控制通道使用 WebSocket（PC 为服务端，默认端口 `:8765`，支持有线 `adb reverse` 与无线局域网直连）；
+音视频主串流全面采用成熟协议引擎，避免自研压制的高延迟：
 
-## 1. 连接建立（握手双方各发一次 hello）
+- **电脑 → 安卓（电脑镜像 `pc_mirror` / 拓展 `extend`）**：**RDP 与 Moonlight 双协议**，可在双端设置页自由切换并实时同步：
+  - **RDP 协议**：PC 端内置 Rust `ironrdp-server`（支持 Win11 家庭版与专业版、不锁屏、支持单屏与 Parsec VDD 虚拟屏、支持旋转时动态改分辨率），同时兼容 FreeRDP Shadow (`wfreerdp-shadow-cli`) 与 Windows 原生 RDP (`:3389`)；安卓端使用 Rust `ironrdp` 原生 JNI (`libsc_rdp_client.so`) 直出 Flutter Texture。支持 `adb reverse tcp:3390 tcp:3390` 单线有线连接。
+  - **Moonlight 协议**：PC 端管理 Sunshine / Apollo 宿主（自动配置目标显示器 `output_name`、编码格式、帧率、码率及 PIN 配对）；安卓端内置编译官方 **`moonlight-common-c`** (`libsc_moonlight.so`) + Android 硬件 `MediaCodec` 解码。
+- **安卓 → 电脑（手机镜像 `phone_mirror`）**：PC 端集成官方 **`scrcpy-server`**，在置顶 PySide6 窗口中实时渲染安卓整屏，底部常驻「返回 / 主页 / 多任务」三大金刚键（无视安卓当前导航模式）。
+- **共享模式（`share`）**：PC 端创建与安卓同分辨率的 Parsec VDD 虚拟屏（不推全屏流），鼠标移入虚拟屏空白区即穿透操控安卓；**拖入或跨在物理屏与虚拟屏交界处的 Windows 应用窗口**，由 PC 裁切仅露出虚拟屏的部分，推送布局与增量帧（二进制魔数 `0x53535731`），安卓端通过系统悬浮窗（`TYPE_APPLICATION_OVERLAY`）在对应位置多窗口悬浮展示并回传触控操作。
 
-1. 平板 → PC：`{"t":"hello","name":"...","model":"...","android":31,"w":2560,"h":1600}`
-   （w/h 为平板自身分辨率；share 模式用它建同分辨率虚拟屏）
-2. PC → 平板：`{"t":"hello","name":"PC","model":"windows","w":..,"h":..}`（回声 w/h，
-   平板收到后才认为 connected —— 握手闩锁）
-3. PC → 平板：`{"t":"config","mode":"mirror|extend|share","monitor":0,
-   "w":1920,"h":1080,"fps":60,"bitrateKbps":8000,"preset":"medium|fast|ultrafast"}`
-   （w/h 是 **PC 实际采集尺寸**，解码器必须等它初始化，不能用 hello 的回声值）
-4. PC → 平板：`{"t":"start"}` 后开始推流（仅 mirror/extend；share 不推流）
+---
 
-重连：平板侧指数退避 1s→30s；重连后 hello/config/start 全部重发。
+## 1. 五种协同模式（双端首页双向同步）
 
-## 2. 二进制视频帧（仅 PC → 平板，mirror/extend）
+| mode | 名称 | PC 端行为 | 安卓端行为 |
+|---|---|---|---|
+| `closed` | 关闭 | 停止所有串流/虚拟屏/剪贴板，保持 WS 连接 | 回到首页，释放串流引擎/悬浮窗/前台服务 |
+| `phone_mirror` | 手机镜像 | 启动 `scrcpy-server`，打开置顶窗口 + 底部三大金刚键 | 保持连接与剪贴板同步 |
+| `pc_mirror` | 电脑镜像 | 按 ComboBox 所选显示器启动 RDP/Moonlight 串流 | 直接进入全屏串流页（`BoxFit.contain` 等比适应，无需悬浮窗权限），支持手写笔/触控回传与自动旋转 |
+| `extend` | 拓展 | 创建与安卓同分辨率的 Parsec VDD 虚拟屏并启动 RDP/Moonlight 串流；**收到 `rotate` 同步原地旋转虚拟屏** | 直接进入全屏串流页，自由 4 向自动旋转，支持手写笔/触控回传 |
+| `share` | 共享 | 创建同分辨率 Parsec VDD（不推全屏流）；鼠标穿透；追踪跨入虚拟屏的 Win 窗口并裁切推流；支持双 IME；**收到 `rotate` 同步原地旋转虚拟屏** | 后台前台服务保活；显示虚拟光标与悬浮 Win 窗口；无障碍检测输入框焦点；后台监听旋转上报 |
 
-16 字节头（大端）+ HEVC Annex B access unit：
+---
 
-```
-偏移  类型    字段
-0     u32    magic = 0x53534331 ("SCC1")
-4     u32    timestamp_ms（相对流开始的毫秒）
-8     u32    codec = 1（HEVC）
-12    u32    payload_len
-16    bytes  HEVC Annex B 数据
-```
+## 2. 控制通道 JSON 消息（`:8765`）
 
-非法 magic → 立即断开并上报错误。视频帧可丢弃（解码器自行处理）。
+### 安卓 → PC
+- `hello`: `{"t":"hello","name":"Android","model":"android","w":2560,"h":1600,"rotation":0}`
+- `mode`: `{"t":"mode","mode":"closed|phone_mirror|pc_mirror|extend|share"}`
+- `rotate`: `{"t":"rotate","w":1600,"h":2560,"rotation":90}`（前台/后台旋转均触发；拓展与共享模式同步旋转 VDD）
+- `stream_params`: `{"t":"stream_params","protocol":"rdp|moonlight","codec":"hevc|h264|av1","fps":60,"bitrateKbps":12000,"scale":1.0,"imeMode":"android|windows"}`
+- `input`: 手写笔（压力/倾斜/旋转/侧键）与多点触控批量事件（`pc_mirror` / `extend` 映射到 Windows Ink `InjectTouchInput`）
+- `focus`: `{"t":"focus","editable":true}`（共享模式安卓输入框焦点通知）
+- `share_win_input`: `{"t":"share_win_input","id":12345,"type":"down|move|up|wheel","x":0.5,"y":0.5,"button":1}`
+- `clipboard` / `clipboard_ack`: 携带 SHA-256 短哈希与递增序号，防死循环、去重、补传（除 `closed` 外全模式启用）
+- `moonlight_pin`: `{"t":"moonlight_pin","pin":"1234","name":"ScreenConnect-Android"}`
 
-## 3. JSON 消息（`{"t":"<type>", ...}`）
+### PC → 安卓
+- `hello`: 握手回执
+- `config`: `{"t":"config","mode":"...","protocol":"...","stream":{...}}`（同步模式、串流参数与 RDP/Moonlight 连接详情）
+- `stream_params`: 串流参数变更推送
+- `share_windows`: `{"t":"share_windows","windows":[{"id":123,"title":"...","x":0.1,"y":0.2,"w":0.5,"h":0.6,"z":0}]}`
+- `cross` / `vmouse` / `vclick` / `vwheel` / `vkey`: 共享模式键鼠穿透与 IME 文本注入
+- `clipboard` / `clipboard_ack`: 双向剪贴板同步与确认
 
-### 平板 → PC
-
-| 消息 | 频率 | 说明 |
-|---|---|---|
-| `hello` | 连接时一次 | 见握手 |
-| `input` | 触控/笔事件（批量，最多 32 个/批） | mirror/extend 才有；share 下平板输入留在本地 |
-| `key` | 键盘按下/抬起 | 同上 |
-| `wheel` | 滚轮 | 同上 |
-| `stats` | 约 2s 一次 | `{"fps":58,"rtt":16,"decodeQueue":2,"drop":0}`，驱动 PC 码率自适应 |
-| `pong` | 响应 ping | |
-| `error` | 出错时 | `{"code":1,"msg":"..."}` |
-| `mode` | 切换模式时 | 平板发起的模式切换，PC 跟随（双向同步） |
-| `rotate` | 旋转后一次 | `{"w":w,"h":h}` 新分辨率（w/h 已交换）；share 下 PC 重建虚拟屏 |
-| `clipboard` | 变化时 | `{"text":"..."}` 安卓剪贴板变化（PC 侧忽略空文本） |
-
-`input` 事件字段：
-- `id`：pointer id（同一笔/指的 down→up 一致）
-- `type`：down / up / move / cancel / hover
-- `tool`：pen / finger / mouse
-- `x`,`y`：归一化 0..1，相对当前渲染画面区域
-- `pressure`：0..1（pen/finger）
-- `tiltX`,`tiltY`：角度 -90..90（Android 弧度 × 180/π）
-- `orientation`：弧度，笔身旋转
-- `buttons`：鼠标按键位（1 左 2 右 4 中），tool=mouse 时有效
-
-### PC → 平板
-
-| 消息 | 频率 | 说明 |
-|---|---|---|
-| `hello`（握手回复） | 连接时一次 | 见握手 |
-| `config` | 连接后、start 前；模式/参数变化时 | 见握手 |
-| `start` / `stop` | 推流开关 | |
-| `ping` | 30s 一次 | 5s 无 pong 判断线 |
-| `quality` | 码率自适应时 | `{"bitrateKbps":6000}` |
-| `clipboard` | PC 剪贴板变化时 | `{"text":"..."}`（安卓写入本机剪贴板） |
-| `cross` | 光标跨入/离开虚拟屏（share） | `{"to":"tablet"\|"pc"}` |
-| `vmouse` | 光标在虚拟屏内移动（share） | `{"x":0..1,"y":0..1}` |
-| `vclick` | 虚拟屏内按键（share） | `{"button":1\|2\|4,"down":true,"x":..,"y":..}` |
-| `vwheel` | 虚拟屏内滚轮（share） | `{"dy":-1}` |
-| `vkey` | 虚拟屏内键盘（share） | `{"text":"a","key":"KeyA","down":true,"mods":["ctrl"]}`；text 非空走 IME commit |
-| `error` | 出错时 | |
-
-## 4. 模式语义（两端共享，双向可切换）
-
-| mode | PC 侧行为 | 平板侧行为 |
-|---|---|---|
-| mirror | 捕获所选显示器 HEVC 推流；平板触控注入主屏 | 全屏渲染主屏画面 + 触控/键鼠转发 |
-| extend | 创建虚拟显示器并捕获之 HEVC 推流；触控注入虚拟屏 | 全屏渲染虚拟屏画面 + 触控/键鼠转发 |
-| share | 建与安卓同分辨率的 VDD 虚拟屏（不推流）；鼠标进入虚拟屏→转发操控安卓，键盘转发；剪贴板双向同步；`rotate` → 重建虚拟屏 | 后台运行；`cross/vmouse/vclick/vwheel/vkey` 注入；`rotate` 上报新分辨率；剪贴板 2s 轮询上报 |
-
-模式切换两条路径：平板发 `mode` → PC 跟随；PC 发 `config.mode` → 平板跟随。
-
-## 5. 坐标系
-
-- `x,y` 归一化 0..1。mirror/extend：平板渲染区 → PC 显示器像素；share：虚拟屏局部坐标/尺寸（虚拟屏与安卓 1:1）。
-- 注入时 PC 加 DPI 缩放换算（GetDpiForMonitor）后映射物理像素。
-- 压力：Android 0..1 → Windows `POINTER_PEN_INFO.pressure` 0..1024；tilt：弧度 → 角度（±90）。
-
-## 6. 可靠性
-
-- JSON 按 TCP 序到达；视频帧可丢弃。
-- 断线重连：指数退避 1s 起、30s 上限（平板侧）。
-- 错误码：1=配置错误，2=内部错误，3=媒体错误。
+### 二进制帧（共享模式悬浮窗）
+- 20 字节小端头：`magic=0x53535731 ("SSW1")` (u32) + `window_id` (u64) + `z_order` (u32) + `payload_len` (u32) + JPEG 数据。

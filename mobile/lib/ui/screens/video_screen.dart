@@ -3,13 +3,13 @@ import 'package:flutter/services.dart';
 
 import '../../main.dart' show ConnectMode, session;
 
-/// Full-screen video surface (mirror / extend modes).
-/// The decoded HEVC frames are a Flutter Texture owned by the native
-/// MediaCodecService; we only display it here.
+/// Full-screen streaming surface for PC Mirror (`pc_mirror`) & Extend (`extend`).
 ///
-/// The texture id is read from the session at build time — the decoder
-/// is re-created on lock/unlock and resume, which swaps the id while
-/// this screen stays mounted.
+/// Key guarantees:
+///  - NEVER locks screen orientation: full 4-way auto-rotation stays enabled at all times!
+///    In Extend mode, rotating Android triggers OrientationMonitor -> PC rotates Parsec VDD.
+///  - Uses `BoxFit.contain` (aspect-fit) so the PC screen is NEVER stretched!
+///  - Zero floating-window / overlay permissions required!
 class VideoScreen extends StatefulWidget {
   const VideoScreen({super.key});
 
@@ -18,47 +18,13 @@ class VideoScreen extends StatefulWidget {
 }
 
 class _VideoScreenState extends State<VideoScreen> {
-  bool _oriented = false;
+  bool _showHud = false;
 
   @override
   void initState() {
     super.initState();
-    // 'config' may arrive a moment after the screen is built, so also
-    // react to session notifications until the orientation applied once.
-    session.addListener(_onSessionChanged);
-    _autoOrient();
-  }
-
-  @override
-  void dispose() {
-    session.removeListener(_onSessionChanged);
-    super.dispose();
-  }
-
-  void _onSessionChanged() => _autoOrient();
-
-  /// Auto-rotate once to match the stream aspect (landscape stream ->
-  /// landscape, portrait stream -> portrait), then release to all
-  /// orientations so the user can rotate freely afterwards.
-  Future<void> _autoOrient() async {
-    if (_oriented) return;
-    final w = session.videoW;
-    final h = session.videoH;
-    if (w == null || h == null) return;
-    _oriented = true;
-    final landscape = w > h;
-    await SystemChrome.setPreferredOrientations([
-      if (landscape) ...[
-        DeviceOrientation.landscapeLeft,
-        DeviceOrientation.landscapeRight,
-      ] else ...[
-        DeviceOrientation.portraitUp,
-        DeviceOrientation.portraitDown,
-      ],
-    ]);
-    // Wait for the rotation animation, then allow free rotation.
-    await Future<void>.delayed(const Duration(milliseconds: 700));
-    if (!mounted) return;
+    // Hide system bars for full-screen immersion, while keeping all 4 orientations unlocked!
+    SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
     SystemChrome.setPreferredOrientations(const [
       DeviceOrientation.portraitUp,
       DeviceOrientation.portraitDown,
@@ -68,21 +34,18 @@ class _VideoScreenState extends State<VideoScreen> {
   }
 
   @override
+  void dispose() {
+    SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) {
     return PopScope(
       canPop: false,
       onPopInvokedWithResult: (didPop, _) {
         if (didPop) return;
-        // 先向 PC 发送 mode='closed' 再断链: disconnect() 会关闭 ws,
-        // 'closed' 必须在 socket 还开着时送达,PC 才能停掉所有模式
-        // (否则背滑后 PC 端模式还活着,重连又回到原模式,无法退出)。
-        // disconnect() 本身会把本地 mode 复位为 share。
-        if (session.mode != ConnectMode.closed) {
-          session.ws.sendJson({'t': 'mode', 'mode': ConnectMode.closed});
-        }
-        // System back: tear down the session (mode + overlay + decoder +
-        // socket) and fall back to the connection page.
-        session.disconnect();
+        session.requestMode(ConnectMode.closed);
       },
       child: Scaffold(
         backgroundColor: Colors.black,
@@ -94,14 +57,25 @@ class _VideoScreenState extends State<VideoScreen> {
               builder: (context, _) {
                 final w = session.videoW;
                 final h = session.videoH;
-                final id = int.tryParse(session.textureIdStr ?? '');
+                final id = session.textureId;
                 if (id == null || w == null || h == null) {
-                  return const Center(
-                    child: CircularProgressIndicator(color: Colors.white),
+                  return Center(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        const CircularProgressIndicator(color: Colors.white),
+                        const SizedBox(height: 16),
+                        Text(
+                          session.streamStage.isNotEmpty
+                              ? session.streamStage
+                              : '正在初始化 ${session.protocol.toUpperCase()} 串流…',
+                          style: const TextStyle(color: Colors.white70),
+                        ),
+                      ],
+                    ),
                   );
                 }
-                // Aspect-fit: scale uniformly to fill maximally without
-                // stretching; mismatched areas stay as black bars.
+                // Aspect-fit (`BoxFit.contain`): never stretches on any orientation!
                 return Center(
                   child: FittedBox(
                     fit: BoxFit.contain,
@@ -114,11 +88,47 @@ class _VideoScreenState extends State<VideoScreen> {
                 );
               },
             ),
-            if (session.decoderError != null)
+            // Subtle top-right HUD toggle pill to exit or inspect protocol/FPS
+            Positioned(
+              top: 12,
+              right: 12,
+              child: SafeArea(
+                child: GestureDetector(
+                  onTap: () => setState(() => _showHud = !_showHud),
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                    decoration: BoxDecoration(
+                      color: Colors.black54,
+                      borderRadius: BorderRadius.circular(20),
+                    ),
+                    child: ListenableBuilder(
+                      listenable: session,
+                      builder: (context, _) => Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Text(
+                            '${session.protocol.toUpperCase()} · ${session.liveFps} FPS',
+                            style: const TextStyle(color: Colors.white70, fontSize: 12),
+                          ),
+                          if (_showHud) ...[
+                            const SizedBox(width: 8),
+                            InkWell(
+                              onTap: () => session.requestMode(ConnectMode.closed),
+                              child: const Icon(Icons.close, color: Colors.white, size: 18),
+                            ),
+                          ],
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+            if (session.streamError != null)
               Positioned(
-                left: 12,
-                right: 12,
-                bottom: 12,
+                left: 16,
+                right: 16,
+                bottom: 16,
                 child: SafeArea(
                   child: Card(
                     color: const Color(0xFFB00020),
@@ -126,14 +136,17 @@ class _VideoScreenState extends State<VideoScreen> {
                       padding: const EdgeInsets.all(12),
                       child: Row(
                         children: [
-                          const Icon(Icons.warning_amber_rounded,
-                              color: Colors.white, size: 20),
+                          const Icon(Icons.warning_amber_rounded, color: Colors.white),
                           const SizedBox(width: 8),
                           Expanded(
                             child: Text(
-                              '视频解码失败：${session.decoderError}',
+                              '串流失败：${session.streamError}',
                               style: const TextStyle(color: Colors.white),
                             ),
+                          ),
+                          TextButton(
+                            onPressed: () => session.requestMode(ConnectMode.closed),
+                            child: const Text('返回', style: TextStyle(color: Colors.white)),
                           ),
                         ],
                       ),

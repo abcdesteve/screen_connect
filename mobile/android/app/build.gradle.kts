@@ -1,6 +1,5 @@
 plugins {
     id("com.android.application")
-    // Kotlin comes from Flutter's built-in Kotlin support (no KGP plugin needed).
     id("dev.flutter.flutter-gradle-plugin")
 }
 
@@ -14,12 +13,32 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
+    buildFeatures {
+        prefab = true
+    }
+
     defaultConfig {
         applicationId = "com.screenconnect.client"
-        minSdk = 24          // Android 7+ (HarmonyOS 4.2 = Android 12)
+        minSdk = 26          // Android 8+ (target Android 12+ / HarmonyOS 4.2+)
         targetSdk = flutter.targetSdkVersion
         versionCode = flutter.versionCode
         versionName = flutter.versionName
+
+        ndk {
+            abiFilters += listOf("arm64-v8a")
+        }
+
+        externalNativeBuild {
+            cmake {
+                arguments += listOf("-DANDROID_STL=c++_shared")
+            }
+        }
+    }
+
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/CMakeLists.txt")
+        }
     }
 
     buildTypes {
@@ -29,16 +48,17 @@ android {
     }
 }
 
+dependencies {
+    // Official Google NDK Prefab OpenSSL 1.1.1+ for moonlight-common-c
+    implementation("com.android.ndk.thirdparty:openssl:1.1.1q-beta-1")
+}
+
 kotlin {
-    // builtInKotlin=false makes Flutter auto-apply KGP, whose default jvmTarget (21)
-    // mismatches the Java target above. Pin Kotlin to 17 to satisfy AGP's consistency check.
     compilerOptions {
         jvmTarget = org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17
     }
 }
 
 flutter {
-    // Flutter project root (pubspec.yaml + lib/) lives two levels up:
-    // screen_connect/pubspec.yaml, android/app -> source = "../..".
     source = "../.."
 }

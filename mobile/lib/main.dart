@@ -10,15 +10,14 @@ import 'services/input_bridge.dart';
 import 'services/ws_client.dart';
 import 'ui/screens/connection_screen.dart';
 import 'ui/screens/log_screen.dart';
+import 'ui/screens/settings_screen.dart';
 import 'ui/screens/video_screen.dart';
 import 'ui/theme.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
-  WidgetsBinding.instance.addObserver(session); // lifecycle: lock/unlock
-  // Explicitly allow every orientation — on some ROMs (incl. HarmonyOS)
-  // rotation only follows if the app declares it; the default system
-  // policy may keep the app locked in one orientation.
+  WidgetsBinding.instance.addObserver(session);
+  // Allow full 4-way auto-rotation across the entire app (incl. VideoScreen)!
   SystemChrome.setPreferredOrientations(const [
     DeviceOrientation.portraitUp,
     DeviceOrientation.portraitDown,
@@ -28,17 +27,23 @@ void main() {
   runApp(const ScreenConnectApp());
 }
 
-/// 连接模式常量('share' | 'mirror' | 'extend' | 'closed')——全局唯一来源,
-/// 避免各处散落字符串字面量。
-/// 'closed' = 关闭:平板通知 PC 停掉所有模式(PC 会暂停投屏/清理虚拟屏),
-/// 同时本地等同"什么都不做"——解码器停止、剪贴板轮询停止、不期望视频流。
+/// 5 collaboration modes synchronized bidirectionally with PC.
 class ConnectMode {
   const ConnectMode._();
 
-  static const String share = 'share';
-  static const String mirror = 'mirror';
-  static const String extend = 'extend';
   static const String closed = 'closed';
+  static const String phoneMirror = 'phone_mirror';
+  static const String pcMirror = 'pc_mirror';
+  static const String extend = 'extend';
+  static const String share = 'share';
+
+  static String normalize(String? raw) {
+    if (raw == 'mirror') return pcMirror;
+    return switch (raw) {
+      phoneMirror || pcMirror || extend || share || closed => raw!,
+      _ => closed,
+    };
+  }
 }
 
 class ScreenConnectApp extends StatelessWidget {
@@ -56,385 +61,417 @@ class ScreenConnectApp extends StatelessWidget {
   }
 }
 
-/// Global session state shared across screens.
+/// Global session state managing:
+///  - WebSocket control channel to PC (:8765)
+///  - Dual streaming protocols (RDP + Moonlight) via StreamEngineManager
+///  - 5 modes (closed / phone_mirror / pc_mirror / extend / share)
+///  - Share Mode floating PC windows (`0x53535731` binary packets) + cursor + IME
+///  - Global deduplicated bidirectional clipboard (all active modes)
+///  - Background-safe auto-rotation reporting -> PC VDD synchronous rotation
 class Session extends ChangeNotifier with WidgetsBindingObserver {
   static const _tag = 'SESSION';
+  static const int _magicShareWin = 0x53535731; // "SSW1"
 
   final WsClient ws = WsClient();
   bool _streamsBound = false;
-  // Handshake latch: completed when the server's hello reply arrives.
-  // connect() must not return before it — otherwise callers checking
-  // session.connected right after connect() race the reply (~50ms late).
   Completer<void>? _helloWait;
-  // init decoder failed once: next attempt should first try to recover
-  // the still-running native decoder (ping) instead of erroring out.
-  bool _videoRestored = false;
 
   bool connected = false;
+  String connectedHost = '127.0.0.1';
   String deviceName = '';
-  String mode = ConnectMode.closed; // share | mirror | extend | closed
-  String? textureIdStr;
+  String mode = ConnectMode.closed;
+  int? textureId;
   String? lastError;
-  String? decoderError;
-  int? _videoW;
-  int? _videoH;
-  int? _videoFps;
-  // Size the live decoder was configured with. A config w/h differing
-  // from it requires release + re-init: the native init() is a no-op
-  // on a running decoder, so a late size change would otherwise be
-  // ignored (black screen / wrong aspect in extend mode).
-  int? _decoderW;
-  int? _decoderH;
+  String? streamError;
+  String streamStage = '';
+  String? moonlightPin;
 
-  // ---- video diagnostic counters (black-screen triage) ----
-  int _videoFramesReceived = 0; // binary frames arriving from the PC
-  int _videoDropped = 0; // frames not fed to the decoder (error / wrong mode)
-  int _lastFrameSize = 0;
-  DateTime _lastVideoStat = DateTime.fromMillisecondsSinceEpoch(0);
-  DateTime _lastDropLog = DateTime.fromMillisecondsSinceEpoch(0);
-  bool _firstFrameFedLogged = false;
+  // Streaming parameters synced bidirectionally with PC
+  String protocol = 'rdp'; // 'rdp' | 'moonlight'
+  String codec = 'hevc';
+  int fps = 60;
+  int bitrateKbps = 12000;
+  double scale = 1.0;
+  String imeMode = 'android';
+  int rdpPort = 3390;
+  int moonlightHttpPort = 47989;
+  int moonlightHttpsPort = 47984;
 
-  // Share-mode clipboard sync with the PC:
-  // - 'clipboard' WS messages from the PC write the Android clipboard.
-  // - a 2s poll pushes Android clipboard changes up as 'clipboard'.
-  static const _orientationChannel = MethodChannel('screenconnect/orientation');
-  static const _clipboardChannel = MethodChannel('screenconnect/clipboard');
+  // Current stream dimensions & live stats
+  int? videoW;
+  int? videoH;
+  int liveFps = 0;
+  Map<String, dynamic>? _activeStreamSpec;
+
+  // Clipboard sync state (active whenever connected && mode != closed)
   Timer? _clipboardPoll;
-  String? _lastClipboard; // null until the first poll (first read only records)
+  String _lastClipHash = '';
+  int _clipSeq = 0;
 
-  /// Stream (video) size, for aspect-fit rendering. Null before 'config'.
-  int? get videoW => _videoW;
-  int? get videoH => _videoH;
+  bool get isStreamingMode =>
+      mode == ConnectMode.pcMirror || mode == ConnectMode.extend;
 
-  /// Start/stop the native HEVC decoder as mode transitions in/out of
-  /// streaming (mirror/extend). 'hello' carries the stream size.
-  Future<void> _syncDecoder() async {
-    // Only mirror/extend stream; 'closed' must NOT init (and must stop) the
-    // decoder, so it is excluded explicitly rather than "not share".
-    final shouldStream =
-        (mode == ConnectMode.mirror || mode == ConnectMode.extend) &&
-        _videoW != null &&
-        _videoH != null;
-    final hasDecoder = textureIdStr != null;
-    if (shouldStream && !hasDecoder) {
-      await _initDecoder();
-    } else if (shouldStream &&
-        hasDecoder &&
-        (_videoW != _decoderW || _videoH != _decoderH)) {
-      // The PC pushed a new capture size while the decoder is still
-      // running (e.g. the extension display was re-created at another
-      // resolution). The native side ignores init() on a live decoder,
-      // so tear it down and rebuild it for the new size.
-      AppLogger.instance.info(_tag, 'syncDecoder: rebuild',
-          '$_decoderW x $_decoderH -> ${_videoW} x ${_videoH} mode=$mode');
-      textureIdStr = null;
-      _decoderW = null;
-      _decoderH = null;
-      await _releaseDecoder();
-      await _initDecoder();
-    } else if (!shouldStream && hasDecoder) {
-      textureIdStr = null;
-      _decoderW = null;
-      _decoderH = null;
-      _firstFrameFedLogged = false;
-      await _releaseDecoder();
-    } else {
-      AppLogger.instance.debug(_tag, 'syncDecoder: skip',
-          'shouldStream=$shouldStream hasDecoder=$hasDecoder');
-    }
-    notifyListeners();
-  }
-
-  /// (Re)create the decoder for the current _videoW/_videoH.
-  Future<void> _initDecoder() async {
-    AppLogger.instance.info(_tag, 'syncDecoder: init',
-        '${_videoW}x$_videoH mode=$mode');
-    try {
-      // Probe the media channel first: distinguishes "native handler
-      // missing" (MissingPluginException) from decoder init failure.
-      // ping reports the live texture id (Long) or null.
-      final alive = await InputBridge.pingMediaChannel();
-      if (alive == null) {
-        decoderError = 'screenconnect/media 通道无响应（ping 失败）';
-        AppLogger.instance.error(_tag, 'decoder probe failed',
-            'media channel unreachable');
-        notifyListeners();
-        return;
-      }
-      final id = await InputBridge.initDecoder(_videoW!, _videoH!,
-          fps: _videoFps ?? 60);
-      textureIdStr = id == null ? null : id.toString();
-      if (textureIdStr == null && !_videoRestored) {
-        // init "failed" (-1): the native decoder may still be alive
-        // with a dead SurfaceTexture (screen was off while mirroring).
-        // Adopt the live texture if the native side offers one; only
-        // surface an error when nothing can be recovered.
-        _videoRestored = true;
-        final liveId = await InputBridge.restoreDecoder(_videoW!, _videoH!,
-            fps: _videoFps ?? 60);
-        textureIdStr = liveId == null ? null : liveId.toString();
-        AppLogger.instance.info(_tag, 'syncDecoder: restored',
-            'adopted live texture=$textureIdStr');
-      }
-      if (textureIdStr != null) {
-        _videoRestored = false;
-        decoderError = null;
-        _decoderW = _videoW;
-        _decoderH = _videoH;
-        _firstFrameFedLogged = false; // next frame fed is a "first" again
-        AppLogger.instance.ok(_tag, 'syncDecoder: init ok',
-            'textureId=$textureIdStr');
-      } else {
-        decoderError = '视频解码器初始化失败（init 返回 -1）';
-        AppLogger.instance.error(_tag, 'syncDecoder: init failed',
-            decoderError!);
-      }
-    } catch (e) {
-      textureIdStr = null;
-      _decoderW = null;
-      _decoderH = null;
-      decoderError = '${e.runtimeType}: $e';
-      AppLogger.instance.error(_tag, 'syncDecoder: init failed',
-          decoderError!);
-    }
-  }
-
-  Future<void> _releaseDecoder() async {
-    AppLogger.instance.info(_tag, 'syncDecoder: release',
-        'was=$textureIdStr');
-    try {
-      await InputBridge.releaseDecoder();
-      AppLogger.instance.ok(_tag, 'syncDecoder: release ok');
-    } catch (e) {
-      AppLogger.instance.error(_tag, 'syncDecoder: release failed',
-          '${e.runtimeType}: $e');
-    }
-  }
-
-  // ---- app lifecycle: screen off kills the SurfaceTexture -----------------
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.paused) {
-      // The SurfaceTexture dies with the activity window. Release the
-      // decoder proactively so it cannot wedge; the socket is untouched
-      // and the PC keeps streaming. Re-created on resume.
-      if ((mode == ConnectMode.mirror || mode == ConnectMode.extend) &&
-          textureIdStr != null) {
-        AppLogger.instance.info(_tag, 'lifecycle paused',
-            'release decoder before SurfaceTexture dies');
-        textureIdStr = null;
-        _syncDecoder();
-      }
-    } else if (state == AppLifecycleState.resumed) {
-      // Re-create the decoder if it was released on pause (or if an
-      // earlier init failed and nothing was recovered yet).
-      if (connected &&
-          (mode == ConnectMode.mirror || mode == ConnectMode.extend) &&
-          textureIdStr == null) {
-        AppLogger.instance.info(_tag, 'lifecycle resumed', 're-init decoder');
-        _syncDecoder();
-      }
+    if (state == AppLifecycleState.resumed && connected && mode != ConnectMode.closed) {
+      // Catch-up clipboard check when returning to foreground
+      _pollClipboardOnce();
     }
   }
 
   void bindStreams() {
     if (_streamsBound) return;
     _streamsBound = true;
-    // Android MotionEvents (finger/pen/mouse incl. MPencil2) -> PC.
-    // Only meaningful in mirror/extend; in share mode the tablet input
-    // stays local to Android.
+
+    // 1. Stylus / touch -> PC Windows Ink (PC Mirror & Extend modes)
     InputBridge.bindPenStream((json) {
-      // share/closed: tablet input stays local to Android.
-      if (mode == ConnectMode.mirror || mode == ConnectMode.extend) {
+      if (connected && isStreamingMode) {
         final data = jsonDecode(json) as Map<String, dynamic>;
         ws.sendJson({'t': 'input', 'events': data['events']});
       }
     });
-    ws.jsonStream.listen((json) {
-      final data = jsonDecode(json) as Map<String, dynamic>;
-      switch (data['t']) {
-        case 'hello':
-          deviceName = data['name']?.toString() ?? '';
-          connected = true;
-          // NB: hello's w/h echo the tablet's own dims (server side
-          // echoes what we sent); the real stream size arrives via
-          // 'config' — do NOT init the decoder from hello.
-          AppLogger.instance.ok(_tag, 'connected', 'device=$deviceName');
-          _helloWait?.complete();
-          _syncDecoder();
-        case 'config':
-          final m = data['mode']?.toString();
-          if (m != null && m.isNotEmpty && m != mode) {
-            AppLogger.instance.info(_tag, 'mode changed', '$mode -> $m');
-            mode = m;
-            // Clipboard sync runs only in share mode: start/stop with it.
-            _syncClipboardPoll();
-          }
-          // Real stream size (PC capture area); hello only echoes the
-          // tablet's own dims, so decoder init must wait for this.
-          final sw = (data['w'] as num?)?.toInt();
-          final sh = (data['h'] as num?)?.toInt();
-          if (sw != null && sh != null && (sw != _videoW || sh != _videoH)) {
-            AppLogger.instance.info(_tag, 'video size', '$_videoW x $_videoH -> $sw x $sh');
-            _videoW = sw;
-            _videoH = sh;
-          }
-          // Live server fps drives decoder pacing (operating rate +
-          // synthesized pts spacing on the native side).
-          final fps = (data['fps'] as num?)?.toInt();
-          // Full config dump: mode/w/h/fps + decoder state, so a wrong
-          // or missing size from the PC is visible in one line.
-          AppLogger.instance.info(_tag, 'config received',
-              'mode=${m ?? mode} w=$sw h=$sh fps=$fps prev=${_videoW}x$_videoH '
-              'decoder=${_decoderW}x$_decoderH textureId=$textureIdStr');
-          _videoFps = fps;
-          _syncDecoder();
-        case 'cross':
-          // PC cursor crossed onto the tablet (share mode)
-          _handleCross(data);
-        case 'vmouse':
-          // PC mouse move on the tablet (normalized 0..1)
-          InputBridge.showCursor(
-              (data['x'] as num?)?.toDouble() ?? 0,
-              (data['y'] as num?)?.toDouble() ?? 0);
-        case 'vclick':
-          // PC mouse button on the tablet
-          if (data['down'] == true) {
-            InputBridge.press((data['x'] as num?)?.toDouble() ?? 0,
-                (data['y'] as num?)?.toDouble() ?? 0);
-          }
-        case 'vwheel':
-          InputBridge.scroll((data['dy'] as num?)?.toInt() ?? 0);
-        case 'vkey':
-          // PC keyboard on the tablet: text via IME, special keys skipped
-          final text = data['text']?.toString() ?? '';
-          if (text.isNotEmpty) {
-            InputBridge.imeCommit(text);
-          }
-        case 'clipboard':
-          // PC clipboard changed -> mirror it onto the Android clipboard.
-          _writeAndroidClipboard(data['text']?.toString() ?? '');
-        case 'error':
-          lastError = data['msg']?.toString();
-          AppLogger.instance.warn(_tag, 'server error', lastError ?? '');
+
+    // 2. Native RDP / Moonlight engine events
+    InputBridge.bindStreamEvents((ev) {
+      final type = ev['type']?.toString() ?? '';
+      switch (type) {
+        case 'connected':
+          streamError = null;
+          streamStage = '已连接';
+          videoW = (ev['w'] as num?)?.toInt() ?? videoW;
+          videoH = (ev['h'] as num?)?.toInt() ?? videoH;
+          AppLogger.instance.ok(_tag, 'stream connected', '${ev['protocol']} ${videoW}x$videoH');
+          notifyListeners();
+        case 'stage':
+          streamStage = ev['stage']?.toString() ?? '';
+          notifyListeners();
         case 'stats':
-        case 'ping':
-        case 'start':
-        case 'stop':
-          break;
+          liveFps = (ev['fps'] as num?)?.toInt() ?? liveFps;
+          final nw = (ev['w'] as num?)?.toInt();
+          final nh = (ev['h'] as num?)?.toInt();
+          if (nw != null && nh != null && (nw != videoW || nh != videoH)) {
+            videoW = nw;
+            videoH = nh;
+            notifyListeners();
+          }
+          if (connected) {
+            ws.sendJson({'t': 'stats', 'fps': liveFps, 'rtt': 0, 'drop': 0});
+          }
+        case 'moonlight_pin':
+          moonlightPin = ev['pin']?.toString();
+          AppLogger.instance.info(_tag, 'Moonlight PIN', 'pin=$moonlightPin');
+          if (connected && moonlightPin != null) {
+            ws.sendJson({'t': 'moonlight_pin', 'pin': moonlightPin, 'name': 'ScreenConnect-Android'});
+          }
+          notifyListeners();
+        case 'error':
+          streamError = ev['msg']?.toString() ?? '串流错误';
+          AppLogger.instance.error(_tag, 'stream error', streamError!);
+          notifyListeners();
+        case 'disconnected':
+          AppLogger.instance.warn(_tag, 'stream disconnected', '${ev['reason']}');
       }
-    }, onError: (Object e) {
-      lastError = e.toString();
-      connected = false;
-      _helloWait?.completeError(e);
-      AppLogger.instance.error(_tag, 'jsonStream error', '${e.runtimeType}: $e');
-      notifyListeners();
     });
 
-    // Android screen rotation -> report the new resolution to the PC.
-    // Native side invokes 'changed' with {w, h} already swapped on
-    // rotation (onConfigurationChanged + displayMetrics).
-    _orientationChannel.setMethodCallHandler((MethodCall call) {
-      if (call.method == 'changed' && call.arguments is Map) {
-        final args = call.arguments as Map;
-        final w = (args['w'] as num?)?.toInt();
-        final h = (args['h'] as num?)?.toInt();
-        if (w != null && h != null && w > 0 && h > 0) {
-          ws.sendJson({'t': 'rotate', 'w': w, 'h': h});
-          AppLogger.instance.debug(_tag, 'orientation changed', '${w}x$h');
+    // 3. Background-safe auto-rotation -> PC (syncs Parsec VDD in Extend & Share!)
+    InputBridge.bindOrientationChannel((w, h, rotation) {
+      AppLogger.instance.info(_tag, 'orientation changed', '${w}x$h rot=$rotation');
+      if (connected) {
+        ws.sendJson({'t': 'rotate', 'w': w, 'h': h, 'rotation': rotation});
+      }
+    });
+
+    // 4. Share Mode floating PC window reverse touches -> PC
+    InputBridge.bindShareOverlayInput((ev) {
+      if (connected && mode == ConnectMode.share) {
+        ws.sendJson({'t': 'share_win_input', ...ev});
+      }
+    });
+
+    // 5. Android editable text focus -> PC (keyboard routing in Share Mode)
+    InputBridge.bindFocusChannel((editable) {
+      if (connected && mode == ConnectMode.share) {
+        ws.sendJson({'t': 'focus', 'editable': editable});
+      }
+    });
+
+    // 6. Native clipboard listener -> PC (deduplicated, all active modes)
+    InputBridge.bindClipboardChannel((text, hash) {
+      if (connected && mode != ConnectMode.closed && hash != _lastClipHash) {
+        _lastClipHash = hash;
+        _clipSeq++;
+        ws.sendJson({'t': 'clipboard', 'text': text, 'hash': hash, 'seq': _clipSeq});
+      }
+    });
+
+    // 7. WebSocket JSON messages from PC
+    ws.jsonStream.listen(
+      (raw) => _handleJson(jsonDecode(raw) as Map<String, dynamic>),
+      onError: (Object e) {
+        lastError = e.toString();
+        connected = false;
+        _helloWait?.completeError(e);
+        AppLogger.instance.error(_tag, 'ws json error', '$e');
+        notifyListeners();
+      },
+    );
+
+    // 8. WebSocket Binary frames (Share Mode floating PC window JPEGs: MAGIC_SHARE_WIN)
+    ws.videoStream.listen((Uint8List pkt) {
+      if (pkt.length < 20) return;
+      final bd = ByteData.sublistView(pkt);
+      final magic = bd.getUint32(0, Endian.little);
+      if (magic == _magicShareWin && mode == ConnectMode.share) {
+        final winId = bd.getUint64(4, Endian.little);
+        final payloadLen = bd.getUint32(16, Endian.little);
+        if (20 + payloadLen <= pkt.length) {
+          final jpeg = Uint8List.sublistView(pkt, 20, 20 + payloadLen);
+          InputBridge.pushShareWindowFrame(winId, jpeg);
         }
       }
-      return Future.value();
     });
 
-    ws.videoStream.listen((Uint8List frame) {
-      _videoFramesReceived++;
-      _lastFrameSize = frame.length;
-      if (decoderError != null) {
-        // stop spamming a dead channel, but keep a throttled tally so
-        // "PC keeps sending, we refuse to feed" is visible.
-        _videoDropped++;
-        _logVideoDropped('decoderError=$decoderError');
-        return;
-      }
-      // After a 'closed' switch the PC stops streaming, but frames may
-      // still be in flight: don't feed a decoder that 'closed' released.
-      if (mode != ConnectMode.mirror && mode != ConnectMode.extend) {
-        _videoDropped++;
-        _logVideoDropped('mode=$mode (decoder not streaming)');
-        return;
-      }
-      // The PC pump prefixes every access unit with a 16-byte wire
-      // header (MAGIC 0x53534331, size, w, h, seq). Strip it before
-      // feeding MediaCodec, which expects raw Annex-B only.
-      const magic = 0x53534331;
-      var payload = frame;
-      if (frame.length >= 16) {
-        final m = frame[0] | (frame[1] << 8) | (frame[2] << 16) | (frame[3] << 24);
-        if (m == magic) payload = frame.sublist(16);
-      }
-      // First frame actually fed after a decoder init/restore: pairs with
-      // the native "FIRST FRAME RENDERED" line to split
-      // "no data from PC" vs "decode/render failure".
-      if (!_firstFrameFedLogged && textureIdStr != null) {
-        _firstFrameFedLogged = true;
-        AppLogger.instance.info(_tag, 'FIRST VIDEO FRAME FED',
-            '${frame.length}B (wire header stripped) expected=${_videoW}x$_videoH '
-            'textureId=$textureIdStr');
-      }
-      InputBridge.feedFrame(payload).catchError((Object e) {
-        decoderError = '${e.runtimeType}: $e';
-        AppLogger.instance.error(_tag, 'feedFrame failed', decoderError!);
-        notifyListeners();
-      });
-      // 1/s summary: received vs dropped, last frame size, expected size.
-      final now = DateTime.now();
-      if (now.difference(_lastVideoStat).inMilliseconds >= 1000) {
-        _lastVideoStat = now;
-        AppLogger.instance.debug(_tag, 'video stat',
-            'recv=$_videoFramesReceived dropped=$_videoDropped last=${_lastFrameSize}B '
-            'mode=$mode expected=${_videoW}x$_videoH textureId=$textureIdStr');
-      }
-    });
-    // Mid-stream drop: the socket died after a successful handshake.
-    // Without this the UI would stay "已连接" forever (m02502).
-    ws.closedStream.listen((_) {
-      if (!connected) return;  // connect()'s internal disconnect() already cleared
+    // 9. Socket close cleanup
+    ws.closedStream.listen((_) async {
+      if (!connected) return;
+      AppLogger.instance.error(_tag, 'connection lost', 'socket closed');
+      await _cleanupLocalMode();
       connected = false;
-      mode = ConnectMode.share;
-      _stopClipboardPoll();
-      AppLogger.instance.error(_tag, 'connection lost',
-          'socket dropped after handshake');
-      _syncDecoder();
+      mode = ConnectMode.closed;
       notifyListeners();
-    }, onError: (Object e) {
-      AppLogger.instance.error(_tag, 'closedStream error',
-          '${e.runtimeType}: $e');
     });
-    AppLogger.instance.info(_tag, 'streams bound',
-        'penEvents -> WS input, video -> MediaCodec, mode=$mode');
   }
 
-  /// Throttled warning for frames received but NOT fed to the decoder
-  /// (decoder error / wrong mode). One line per 5 s at most.
-  void _logVideoDropped(String reason) {
-    final now = DateTime.now();
-    if (now.difference(_lastDropLog).inMilliseconds < 5000) return;
-    _lastDropLog = now;
-    AppLogger.instance.warn(_tag, 'video frames received but not fed',
-        'recv=$_videoFramesReceived dropped=$_videoDropped last=${_lastFrameSize}B reason=$reason '
-        'mode=$mode textureId=$textureIdStr');
+  Future<void> _handleJson(Map<String, dynamic> data) async {
+    switch (data['t']) {
+      case 'hello':
+        deviceName = data['name']?.toString() ?? 'PC';
+        connected = true;
+        AppLogger.instance.ok(_tag, 'connected', 'host=$connectedHost device=$deviceName');
+        _helloWait?.complete();
+        notifyListeners();
+
+      case 'config':
+        _applyStreamParamsFromWire(data);
+        final newMode = ConnectMode.normalize(data['mode']?.toString());
+        final modeChanged = newMode != mode;
+        if (modeChanged) {
+          AppLogger.instance.info(_tag, 'mode changed', '$mode -> $newMode');
+          await _onModeTransition(mode, newMode);
+          mode = newMode;
+        }
+        _syncClipboardPoll();
+
+        final stream = data['stream'];
+        if (isStreamingMode && stream is Map) {
+          await _startOrUpdateNativeStream(Map<String, dynamic>.from(stream));
+        } else if (!isStreamingMode && textureId != null) {
+          await _stopNativeStream();
+        }
+        notifyListeners();
+
+      case 'stream_params':
+        _applyStreamParamsFromWire(data);
+        notifyListeners();
+
+      case 'share_windows':
+        if (mode == ConnectMode.share) {
+          final list = (data['windows'] as List?) ?? const [];
+          await InputBridge.updateShareWindows(list);
+        }
+
+      case 'cross':
+        final to = data['to']?.toString() ?? 'pc';
+        if (to == 'tablet') {
+          InputBridge.showOverlay();
+        } else {
+          InputBridge.hideOverlay();
+        }
+
+      case 'vmouse':
+        InputBridge.showCursor(
+          (data['x'] as num?)?.toDouble() ?? 0.0,
+          (data['y'] as num?)?.toDouble() ?? 0.0,
+        );
+
+      case 'vclick':
+        if (data['down'] == true) {
+          InputBridge.press(
+            (data['x'] as num?)?.toDouble() ?? 0.0,
+            (data['y'] as num?)?.toDouble() ?? 0.0,
+          );
+        }
+
+      case 'vwheel':
+        InputBridge.scroll((data['dy'] as num?)?.toInt() ?? 0);
+
+      case 'vkey':
+        final text = data['text']?.toString() ?? '';
+        final name = data['name']?.toString() ?? '';
+        if (text.isNotEmpty) {
+          InputBridge.imeCommit(text);
+        } else if (name.isNotEmpty) {
+          InputBridge.imeSpecialKey(name);
+        }
+
+      case 'clipboard':
+        if (mode != ConnectMode.closed) {
+          final text = data['text']?.toString() ?? '';
+          final hash = data['hash']?.toString() ?? '';
+          if (text.isNotEmpty && hash != _lastClipHash) {
+            _lastClipHash = hash;
+            await InputBridge.setClipboard(text, hash: hash);
+            ws.sendJson({'t': 'clipboard_ack', 'hash': hash, 'seq': data['seq'] ?? 0});
+          }
+        }
+
+      case 'moonlight_pin_result':
+        if (data['ok'] == true) {
+          moonlightPin = null;
+          AppLogger.instance.ok(_tag, 'Moonlight paired', 'PIN approved by PC');
+          notifyListeners();
+        }
+
+      case 'error':
+        lastError = data['msg']?.toString();
+        AppLogger.instance.warn(_tag, 'server error', lastError ?? '');
+        notifyListeners();
+    }
   }
 
-  void _handleCross(Map<String, dynamic> data) {
-    final to = data['to']?.toString() ?? 'pc';
-    if (to == 'tablet') {
-      // cursor landed on the tablet: show overlay + grab input focus
-      InputBridge.showOverlay();
-      AppLogger.instance.debug(_tag, 'cross -> tablet (overlay shown)');
-    } else {
-      InputBridge.hideOverlay();
-      AppLogger.instance.debug(_tag, 'cross -> pc (overlay hidden)');
+  void _applyStreamParamsFromWire(Map<String, dynamic> data) {
+    if (data['protocol'] is String) protocol = data['protocol'] as String;
+    if (data['codec'] is String) codec = data['codec'] as String;
+    if (data['fps'] is num) fps = (data['fps'] as num).toInt();
+    if (data['bitrateKbps'] is num) bitrateKbps = (data['bitrateKbps'] as num).toInt();
+    if (data['scale'] is num) scale = (data['scale'] as num).toDouble();
+    if (data['imeMode'] is String) imeMode = data['imeMode'] as String;
+    if (data['rdpPort'] is num) rdpPort = (data['rdpPort'] as num).toInt();
+    if (data['moonlightHttpPort'] is num) {
+      moonlightHttpPort = (data['moonlightHttpPort'] as num).toInt();
+    }
+    if (data['moonlightHttpsPort'] is num) {
+      moonlightHttpsPort = (data['moonlightHttpsPort'] as num).toInt();
+    }
+  }
+
+  Future<void> _onModeTransition(String prev, String next) async {
+    if (prev == ConnectMode.share && next != ConnectMode.share) {
+      await InputBridge.hideCursor();
+      await InputBridge.clearShareWindows();
+      await InputBridge.stopForegroundService();
+    }
+    if ((prev == ConnectMode.pcMirror || prev == ConnectMode.extend) &&
+        next != ConnectMode.pcMirror &&
+        next != ConnectMode.extend) {
+      await _stopNativeStream();
+    }
+    if (next == ConnectMode.share) {
+      // Keep Share Mode alive in background (overlays + rotation + clipboard)
+      await InputBridge.startForegroundService();
+    }
+  }
+
+  Future<void> _startOrUpdateNativeStream(Map<String, dynamic> spec) async {
+    final proto = spec['protocol']?.toString() ?? protocol;
+    final w = (spec['w'] as num?)?.toInt() ?? 1920;
+    final h = (spec['h'] as num?)?.toInt() ?? 1080;
+    final prevSpec = _activeStreamSpec;
+
+    // If RDP stream is already running on the same host/port and only rotated/resized,
+    // resize in-place cleanly (or restart if protocol/port changed)!
+    final sameSession = textureId != null &&
+        prevSpec != null &&
+        prevSpec['protocol'] == proto &&
+        prevSpec['port'] == spec['port'];
+
+    videoW = w;
+    videoH = h;
+    _activeStreamSpec = spec;
+    streamError = null;
+
+    if (sameSession && proto == 'rdp') {
+      AppLogger.instance.info(_tag, 'RDP resize in-place', '${w}x$h');
+      await InputBridge.resizeStream(w, h);
+      notifyListeners();
+      return;
+    }
+
+    streamStage = proto == 'moonlight' ? '连接 Moonlight…' : '连接 RDP…';
+    notifyListeners();
+    try {
+      final params = <String, dynamic>{
+        ...spec,
+        'protocol': proto,
+        'host': connectedHost,
+        'w': w,
+        'h': h,
+        'fps': (spec['fps'] as num?)?.toInt() ?? fps,
+        'bitrateKbps': (spec['bitrateKbps'] as num?)?.toInt() ?? bitrateKbps,
+        'codec': spec['codec']?.toString() ?? codec,
+      };
+      final id = await InputBridge.startStream(params);
+      textureId = id;
+      if (id == null) {
+        streamError = '启动 $proto 串流引擎失败';
+      }
+    } catch (e) {
+      textureId = null;
+      streamError = '$e';
+    }
+    notifyListeners();
+  }
+
+  Future<void> _stopNativeStream() async {
+    _activeStreamSpec = null;
+    textureId = null;
+    videoW = null;
+    videoH = null;
+    streamError = null;
+    streamStage = '';
+    await InputBridge.stopStream();
+  }
+
+  Future<void> _cleanupLocalMode() async {
+    _stopClipboardPoll();
+    await _stopNativeStream();
+    await InputBridge.hideCursor();
+    await InputBridge.clearShareWindows();
+    await InputBridge.stopForegroundService();
+  }
+
+  Future<void> requestMode(String newMode) async {
+    if (!connected) return;
+    final normalized = ConnectMode.normalize(newMode);
+    if (normalized == mode) return;
+    await ws.sendJson({'t': 'mode', 'mode': normalized});
+  }
+
+  Future<void> pushStreamParams({
+    String? newProtocol,
+    String? newCodec,
+    int? newFps,
+    int? newBitrateKbps,
+    double? newScale,
+    String? newImeMode,
+  }) async {
+    if (newProtocol != null) protocol = newProtocol;
+    if (newCodec != null) codec = newCodec;
+    if (newFps != null) fps = newFps;
+    if (newBitrateKbps != null) bitrateKbps = newBitrateKbps;
+    if (newScale != null) scale = newScale;
+    if (newImeMode != null) imeMode = newImeMode;
+    notifyListeners();
+    if (connected) {
+      await ws.sendJson({
+        't': 'stream_params',
+        'protocol': protocol,
+        'codec': codec,
+        'fps': fps,
+        'bitrateKbps': bitrateKbps,
+        'scale': scale,
+        'imeMode': imeMode,
+      });
     }
   }
 
@@ -443,90 +480,58 @@ class Session extends ChangeNotifier with WidgetsBindingObserver {
     lastError = null;
     _helloWait = Completer<void>();
     try {
+      final parsed = Uri.tryParse(uri);
+      connectedHost = (parsed?.host.isNotEmpty == true) ? parsed!.host : '127.0.0.1';
       await ws.connect(uri, timeout: timeout);
     } catch (e) {
       _helloWait = null;
       connected = false;
-      AppLogger.instance.error(_tag, 'connect failed', '${e.runtimeType}: $e');
+      AppLogger.instance.error(_tag, 'connect failed', '$e');
       rethrow;
     }
+
+    // Send real physical display resolution & rotation immediately in hello!
+    final metrics = await InputBridge.getDisplayMetrics();
+    bindStreams();
     await ws.sendJson({
       't': 'hello',
-      'name': 'tablet',
+      'name': 'Android',
       'model': 'android',
+      'w': metrics['w'],
+      'h': metrics['h'],
+      'rotation': metrics['rotation'],
     });
-    bindStreams();
-    // Block until the PC's hello reply arrives: session.connected (and the
-    // caller's success branch) is only valid once it has.
+
     try {
       await _helloWait!.future.timeout(const Duration(seconds: 5));
     } on TimeoutException {
       _helloWait = null;
-      AppLogger.instance.error(_tag, 'connect failed',
-          'handshake timeout: no hello reply from PC ($uri)');
+      AppLogger.instance.error(_tag, 'handshake timeout', uri);
       rethrow;
     }
     _helloWait = null;
-    // Clipboard sync is active while connected in share mode.
     _syncClipboardPoll();
-    AppLogger.instance.ok(_tag, 'connect handshake done', 'mode=$mode');
   }
 
   Future<void> disconnect() async {
-    if (mode != ConnectMode.share) {
-      AppLogger.instance.info(_tag, 'mode reset', '$mode -> share');
+    if (connected && mode != ConnectMode.closed) {
+      await ws.sendJson({'t': 'mode', 'mode': ConnectMode.closed});
     }
-    // 关掉所有模式：虚拟光标覆盖层 -> 解码器 -> WS -> 状态复位。
-    InputBridge.hideCursor();
-    _stopClipboardPoll();
-    mode = ConnectMode.share;
-    await _syncDecoder();
+    await _cleanupLocalMode();
     await ws.disconnect();
     connected = false;
-    // Release the video screen's one-time auto-rotation back to free
-    // rotation so the home page follows the sensor again.
-    await SystemChrome.setPreferredOrientations(const [
-      DeviceOrientation.portraitUp,
-      DeviceOrientation.portraitDown,
-      DeviceOrientation.landscapeLeft,
-      DeviceOrientation.landscapeRight,
-    ]);
-    AppLogger.instance.info(_tag, 'disconnected', 'mode=share');
+    mode = ConnectMode.closed;
     notifyListeners();
   }
 
-  @override
-  void dispose() {
-    _stopClipboardPoll();
-    ws.disconnect();
-    super.dispose();
-  }
-
-  // ---- share-mode clipboard sync ---------------------------------------
-
-  /// Write text received from the PC onto the Android clipboard.
-  void _writeAndroidClipboard(String text) {
-    _clipboardChannel.invokeMethod('set', {'text': text})
-        .catchError((Object e) {
-      AppLogger.instance.error(_tag, 'clipboard set failed',
-          '${e.runtimeType}: $e');
-    });
-  }
-
-  /// Start the 2s poll only while connected in share mode, else stop.
+  // ---- Global Bidirectional Clipboard Sync (active in all modes != closed) ----
   void _syncClipboardPoll() {
-    if (connected && mode == ConnectMode.share) {
-      _startClipboardPoll();
+    if (connected && mode != ConnectMode.closed) {
+      _clipboardPoll ??=
+          Timer.periodic(const Duration(seconds: 2), (_) => _pollClipboardOnce());
     } else {
       _stopClipboardPoll();
     }
-  }
-
-  void _startClipboardPoll() {
-    if (_clipboardPoll != null) return;
-    AppLogger.instance.debug(_tag, 'clipboard poll started', '2s');
-    _clipboardPoll = Timer.periodic(const Duration(seconds: 2),
-        (_) => _pollClipboard());
   }
 
   void _stopClipboardPoll() {
@@ -534,29 +539,21 @@ class Session extends ChangeNotifier with WidgetsBindingObserver {
     _clipboardPoll = null;
   }
 
-  /// Read the Android clipboard and push changes up to the PC.
-  /// The first read only records the baseline (no unsolicited push on
-  /// connect — the PC keeps its own clipboard).
-  void _pollClipboard() {
-    if (!connected || mode != ConnectMode.share) return;
-    _clipboardChannel.invokeMethod('get').then((Object? text) {
-      final t = text?.toString() ?? '';
-      final firstRead = _lastClipboard == null;
-      final changed = !firstRead && _lastClipboard != t;
-      _lastClipboard = t;
-      if (changed) {
-        ws.sendJson({'t': 'clipboard', 'text': t});
-      }
-    }).catchError((Object e) {
-      AppLogger.instance.debug(_tag, 'clipboard get failed',
-          '${e.runtimeType}: $e');
-    });
+  Future<void> _pollClipboardOnce() async {
+    if (!connected || mode == ConnectMode.closed) return;
+    final clip = await InputBridge.getClipboard();
+    final text = clip['text'] ?? '';
+    final hash = clip['hash'] ?? '';
+    if (text.isNotEmpty && hash.isNotEmpty && hash != _lastClipHash) {
+      _lastClipHash = hash;
+      _clipSeq++;
+      ws.sendJson({'t': 'clipboard', 'text': text, 'hash': hash, 'seq': _clipSeq});
+    }
   }
 }
 
 final session = Session();
 
-/// Root widget switching between connection, log and video surfaces.
 class RootScreen extends StatefulWidget {
   const RootScreen({super.key});
 
@@ -565,9 +562,6 @@ class RootScreen extends StatefulWidget {
 }
 
 class _RootScreenState extends State<RootScreen> {
-  // 0 = 连接页,1 = 日志页(底部导航独立页)。
-  // 两页都常驻在 IndexedStack 中,切回时保留各自状态。
-  // 日志不再以"子页面"压栈/同层覆盖呈现,而是由底部导航切换。
   int _tabIndex = 0;
 
   @override
@@ -575,11 +569,9 @@ class _RootScreenState extends State<RootScreen> {
     return ListenableBuilder(
       listenable: session,
       builder: (context, _) {
-        // 镜像/拓展模式:视频页保持全屏,底部导航让位给画面。
-        // 'closed' 不再投屏(解码器已释放),回到连接页即可。
-        if (session.connected &&
-            (session.mode == ConnectMode.mirror ||
-                session.mode == ConnectMode.extend)) {
+        // PC Mirror & Extend: jump straight into full-screen streaming page
+        // (zero floating window / overlay permission required!)
+        if (session.connected && session.isStreamingMode) {
           return const VideoScreen();
         }
         return Scaffold(
@@ -587,6 +579,7 @@ class _RootScreenState extends State<RootScreen> {
             index: _tabIndex,
             children: const [
               ConnectionScreen(),
+              SettingsScreen(),
               LogScreen(),
             ],
           ),
@@ -598,6 +591,11 @@ class _RootScreenState extends State<RootScreen> {
                 icon: Icon(Icons.link_outlined),
                 selectedIcon: Icon(Icons.link),
                 label: '连接',
+              ),
+              NavigationDestination(
+                icon: Icon(Icons.tune_outlined),
+                selectedIcon: Icon(Icons.tune),
+                label: '设置',
               ),
               NavigationDestination(
                 icon: Icon(Icons.list_alt_outlined),

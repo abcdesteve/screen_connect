@@ -1,97 +1,51 @@
-# ScreenConnect —— 安卓平板作 Win11 副屏（有线）
+# ScreenConnect 架构说明（Win11 ↔ Android 12+ 多屏协同）
 
-功能对标华为多屏协同：安卓平板作为 Windows 电脑的扩展副屏。
-支持 **共享 / 镜像 / 拓展** 三种模式，支持安卓手写笔（HarmonyOS 4.2 MPencil2，蓝牙连平板）
-转换为 Windows Ink 虚拟手写笔。
-
-- Windows 端：Python 3.12（项目内 venv）+ PySide6 + qfluentwidgets（Fluent 风格）
-- Android 端：Flutter（Dart 核心，薄 Kotlin 平台壳：平台通道/MediaCodec/纹理）+ Material Design
-- 传输：USB 有线。**主方案：USB 网络共享(RNDIS) 直连**；adb reverse 备用（PC 端自动建立）
-- 编码：**PC 端捕获并编码（HEVC）**，平板端 MediaCodec 硬件解码 —— 平板无需任何录屏授权
+ScreenConnect 是一款对标华为多屏协同的跨设备协作软件，支持 **Win11（Python + PySide6 + qfluentwidgets）** 与 **Android 12+（Flutter + Material 3 + Kotlin/C/Rust 原生引擎）** 双向协同。
 
 ## 1. 总体架构
 
 ```
-┌──────────────────── Windows 11 (Python 3.12) ─────────────────┐
-│  UI 层    PySide6 + qfluentwidgets (Fluent)                   │
-│  服务端   WsServer：WebSocket :8765，平板拨入（唯一入口）        │
-│  画面     DXGI 采集 -> HEVC 编码 -> 二进制帧下发                │
-│  输入     WH_MOUSE_LL/键盘钩子 + SendInput + InjectTouchInput  │
-│           (PT_PEN / PT_TOUCH + POINTER_PEN_INFO = Windows Ink) │
-└─────────────────────────── USB (RNDIS) ───────────────────────┘
-        PC 开服务端；平板经 RNDIS IP 或 adb reverse(127.0.0.1) 拨入
-┌────────────────────── Android 平板 (Flutter) ──────────────────┐
-│  传输层   WebSocket 客户端（自动发现：网关 IP / RNDIS 网段探测）  │
-│  解码层   MediaCodec HEVC 硬解 -> SurfaceTexture（Flutter Texture）│
-│  输入层   应用自身全屏窗口 MotionEvent（压力/倾斜/笔型）          │
-│          → 平台通道 → JSON → PC                                 │
-│  日志层   AppLogger（环形缓冲 + Stream）-> 连接页底部日志面板     │
-└────────────────────────────────────────────────────────────────┘
+┌──────────────────────── Windows 11 宿主 (pc/) ────────────────────────┐
+│  UI 层        PySide6 + qfluentwidgets (5 模式 SegmentedWidget)       │
+│  控制面       WsServer (:8765) — 模式/旋转/剪贴板/焦点/手写笔/悬浮窗   │
+│  主串流协议   双协议可切换:                                            │
+│               1) RDP: 内置 Rust ironrdp-server (:3390，免锁屏支持VDD)  │
+│                  + 兼容 FreeRDP Shadow / Windows 原生 RDP (:3389)     │
+│               2) Moonlight: Sunshine / Apollo 宿主自动管理与配对       │
+│  手机镜像     集成官方 scrcpy-server -> 置顶窗口 + 底部安卓三大金刚键   │
+│  虚拟屏       Parsec VDD (pc/virtual_display) — 原地旋转同步           │
+│  共享模式     ShareWindowTracker 裁切跨入 VDD 的 Win 窗口推流          │
+│               + 鼠标穿透 + Windows 可见主屏 IME 代理条                 │
+│  剪贴板       ClipboardSyncManager (SHA-256 去重/防死循环/补传，全模式) │
+└────────────────── 有线 (adb reverse) / 无线 (WiFi) ───────────────────┘
+┌────────────────────── Android 12+ 端 (mobile/) ───────────────────────┐
+│  UI 层        Flutter Material 3 (连接 / 设置 / 日志 + 全屏串流页)      │
+│  双串流引擎   1) RDP: Rust ironrdp JNI (libsc_rdp_client.so) -> Surface│
+│               2) Moonlight: 官方 moonlight-common-c JNI               │
+│                  (libsc_moonlight.so) -> 硬件 MediaCodec -> Texture   │
+│  自动旋转     OrientationMonitor (DisplayListener，前台/后台均生效)    │
+│  共享悬浮窗   ShareOverlayManager (TYPE_APPLICATION_OVERLAY 多窗裁切)  │
+│  输入与笔     PenStylusPlugin (压感/倾角/侧键 -> Windows Ink)          │
+│               MyAccessibilityService (焦点检测/手势) + IME 实时注入     │
+└───────────────────────────────────────────────────────────────────────┘
 ```
 
-### 数据流
+## 2. 五种协同模式
 
-- **画面（PC → 平板）**：PC DXGI 捕获（主屏 或 虚拟显示器）→ FFmpeg HEVC 编码 →
-  WebSocket 二进制帧（16 字节头 + Annex-B）→ 平板 MediaCodec 硬解 → Flutter Texture 渲染。
-  **平板端零录屏授权**（不需要 MediaProjection）。
-- **键鼠（平板 → PC）**：共享模式下 PC 鼠标越过屏幕边缘即切焦点（ShareController），
-  平板 MotionEvent → JSON → SendInput 注入 Windows；镜像/拓展模式下平板触摸直接注入
-  虚拟显示器（InjectTouchInput PT_PEN/PT_TOUCH）。
-- **手写笔（平板 → PC）**：MotionEvent（toolType=PEN、AXIS_PRESSURE 0–1、AXIS_TILT 弧度、
-  AXIS_ORIENTATION）→ JSON → `InjectTouchInput(PT_PEN)` + `POINTER_PEN_INFO`
-  （pressure 0–1024、tilt ±90°、硬件转换 ToolType）→ Windows Ink 识别为真实手写笔。
-  MPencil2 蓝牙连平板，系统合成 MotionEvent，走同一条链路。
-- **PC → 平板手写笔**：Windows Ink 笔迹无法导出到普通进程（系统限制），v1 不做，已知限制。
+1. **关闭（`closed`）**：停止所有串流、虚拟屏与悬浮窗，保留控制连接。
+2. **手机镜像（`phone_mirror`）**：PC 通过 `scrcpy-server` 捕获安卓全屏并在置顶窗口展示，底部常驻「返回 / 主页 / 多任务」三大金刚键。
+3. **电脑镜像（`pc_mirror`）**：PC 端通过 `ComboBox` 选择屏幕，经 RDP 或 Moonlight 串流到安卓端；安卓端直接进入全屏适应比例视图（`BoxFit.contain`，不拉伸、无需悬浮窗权限），支持手写笔与触控回传 Windows Ink。
+4. **拓展（`extend`）**：PC 创建与安卓同分辨率的 Parsec VDD 虚拟屏并串流；**安卓设备自由 4 向自动旋转，PC 同步原地旋转虚拟屏并刷新串流分辨率**。
+5. **共享（`share`）**：PC 创建同分辨率 Parsec VDD（不推全屏流）；鼠标进入虚拟屏空白区穿透操控安卓；**拖入或卡在屏幕边缘的 Win 应用仅裁切虚拟屏露出部分并在安卓端对应位置创建悬浮窗展示**；支持多窗口与后台旋转同步；检测安卓输入框焦点转发键盘与中文输入。
 
-### 三种模式
+## 3. 目录导航
 
-| 模式 | 实现 | 说明 |
-|---|---|---|
-| 共享 | SecondaryWindow 停靠副屏右缘占焦点，不投屏 | 鼠标越界切换 PC/平板焦点，可只共用键鼠 |
-| 镜像 | 捕获主屏 | 平板显示主屏画面 |
-| 拓展 | 虚拟显示器延伸主屏，捕获虚拟屏 | 标准扩展桌面（VirtualDisplayTaker，Win11） |
-
-### 连接流程
-
-1. 数据线连接，平板开启「USB 网络共享」（一次性系统设置）
-2. PC 启动应用即监听 `ws://0.0.0.0:8765`，并轮询 adb 自动建立 reverse 隧道
-3. 安卓 App 启动后自动探测候选 IP（网关地址 / RNDIS 网段）逐个尝试 `ws://<ip>:8765`
-4. 备用：App 内手动填 `ws://<平板IP>:8765`
-
-握手协议：平板发 hello → PC 回 `{"t":"hello"}` 确认 → 平板进入 connected。
-（此前平板一直显示连接失败即因 PC 不回 hello，已修复；旧 APK 需重新构建。）
-
-## 2. 目录结构
-
-```
-screen_connect/
-├── ARCHITECTURE.md
-├── README.md
-├── TASKS.md
-├── docs/PROTOCOL.md              # 帧格式、消息协议
-│   docs/RUNBOOK.md               # 真机运行步骤
-├── pc/                           # Windows 端（Python 3.12 扁平布局 + .venv）
-│   ├── main.py                   # 入口
-│   ├── config.py models.py       # 设置 / 协议模型
-│   ├── adb.py                    # adb reverse 隧道管理
-│   ├── ui/                       # Fluent 主窗口 + pages/ + ShareController
-│   ├── transport/server.py       # WsServer（平板连接入口）
-│   ├── capture/ encode/ stream/  # 采集 / 编码 / 画面泵
-│   ├── input/                    # 钩子采集 + SendInput/InjectTouchInput 注入
-│   └── display/                  # SecondaryWindow（共享模式）
-└── mobile/                       # Flutter 工程根（安卓端，lib/ 与平台目录同级）
-    ├── lib/
-    │   ├── main.dart             # Session 状态机
-    │   ├── services/             # ws_client / input_bridge / net_discovery / app_logger
-    │   └── ui/screens/           # connection_screen（含日志面板）/ video_screen
-    └── app/  gradle/  ...        # 平台目录（内置 Kotlin，无 KGP）
-```
-
-## 3. 已知限制
-
-- PC → 平板手写笔：Windows Ink 无法导出，v1 不做
-- 平板 USB 网络共享需在系统设置手动开启（一次性）
-- HarmonyOS 4.2（MatePad Air 11.5）按 Android 12(API 31) 适配；MotionEvent 笔数据、
-  MediaCodec 均为标准 Android API，兼容
-- MPencil2 蓝牙连接平板，采集走标准 Android 手写笔 API（MotionEvent toolType=PEN）
-- 独占全屏游戏（flip model 除外）DXGI 捕获可能黑屏，列为已知限制
+- `pc/streaming/`：RDP 宿主管理（`rdp_host.py`）、Moonlight/Sunshine 管理（`moonlight_host.py`）、手机镜像（`scrcpy_host.py`）
+- `pc/rdp_server/`：内置 Rust `ironrdp-server` 源码（编译至 `tools/screenconnect-rdp-server.exe`）
+- `pc/ui/`：`main_window.py`、`phone_mirror_window.py`、`share_controller.py`、`share_window_tracker.py`、`ime_proxy.py`、`pages/`
+- `pc/virtual_display/`：Parsec VDD 驱动控制与原地旋转（`device.py`、`manager.py`）
+- `pc/clipboard_sync.py`：全局去重/防死循环/补传双向剪贴板
+- `mobile/android/app/src/main/cpp/`：官方 `moonlight-common-c` 源码与 JNI 桥接
+- `mobile/android/app/src/main/rust/sc_rdp_client/`：Android 端 Rust `ironrdp` 原生 JNI 客户端
+- `mobile/android/app/src/main/kotlin/com/screenconnect/client/`：串流管理、共享悬浮窗、后台旋转监听、无障碍焦点检测与 IME
+- `mobile/lib/`：Flutter 连接页、设置页、日志页、全屏自适应串流页

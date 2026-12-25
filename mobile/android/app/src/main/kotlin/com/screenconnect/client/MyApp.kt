@@ -2,7 +2,7 @@ package com.screenconnect.client
 
 import android.app.Application
 
-/** Holds the application context (injector needs it without an Activity). */
+/** Holds application context and starts background-safe orientation monitoring. */
 class MyApp : Application() {
     companion object {
         lateinit var appContext: MyApp
@@ -12,5 +12,6 @@ class MyApp : Application() {
     override fun onCreate() {
         super.onCreate()
         appContext = this
+        OrientationMonitor.start(this)
     }
 }

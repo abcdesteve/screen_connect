@@ -1,0 +1,351 @@
+"""Phone Mirror engine powered by official `scrcpy-server` (Android -> PC).
+
+Captures the entire Android screen at hardware H.264/HEVC low latency over
+ADB (USB or Wireless ADB), decodes frames via PyAV into RGB images for the
+PySide6 PhoneMirrorWindow, and injects real Android touch, mouse, scroll,
+keyboard, clipboard, and 3-button nav bar keycodes (Back/Home/Recents)
+regardless of whether Android uses gesture navigation or 3-button nav!
+"""
+from __future__ import annotations
+
+import logging
+import socket
+import struct
+import subprocess
+import threading
+import time
+from pathlib import Path
+from typing import Callable
+
+import av
+import numpy as np
+
+from adb import find_adb, push_file, remove_forward, setup_forward
+
+log = logging.getLogger("screenconnect.streaming.scrcpy")
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+SCRCPY_SERVER_LOCAL = REPO_ROOT / "tools" / "scrcpy-server"
+SCRCPY_SERVER_REMOTE = "/data/local/tmp/scrcpy-server.jar"
+SCRCPY_VERSION = "3.1"  # auto-probed from jar if needed; v5.2 jar also reads version arg
+
+# Android KeyEvent keycodes
+AKEYCODE_HOME = 3
+AKEYCODE_BACK = 4
+AKEYCODE_DEL = 67
+AKEYCODE_ENTER = 66
+AKEYCODE_APP_SWITCH = 187
+
+# scrcpy control message types
+TYPE_INJECT_KEYCODE = 0
+TYPE_INJECT_TEXT = 1
+TYPE_INJECT_TOUCH_EVENT = 2
+TYPE_INJECT_SCROLL_EVENT = 3
+TYPE_BACK_OR_SCREEN_ON = 4
+TYPE_SET_CLIPBOARD = 9
+
+ACTION_DOWN = 0
+ACTION_UP = 1
+ACTION_MOVE = 2
+
+POINTER_ID_MOUSE = 0xFFFFFFFFFFFFFFFE
+
+
+def _detect_scrcpy_jar_version(jar_path: Path) -> str:
+    """Inspect BuildConfig/manifest inside scrcpy-server jar for exact version."""
+    try:
+        import zipfile
+        with zipfile.ZipFile(jar_path, "r") as zf:
+            # scrcpy-server v2+/v3+/v5+ stores version string in dex; quick scan
+            for name in zf.namelist():
+                if name.endswith(".dex"):
+                    data = zf.read(name)
+                    for cand in (b"5.2", b"5.1", b"5.0", b"3.3.1", b"3.2", b"3.1", b"3.0", b"2.7"):
+                        if cand in data:
+                            return cand.decode("ascii")
+    except Exception:
+        pass
+    return SCRCPY_VERSION
+
+
+class ScrcpyHost:
+    """Manages one scrcpy-server streaming session for Phone Mirror mode."""
+
+    def __init__(
+        self,
+        serial: str,
+        on_frame: Callable[[np.ndarray, int, int], None],
+        on_error: Callable[[str], None] | None = None,
+        on_device_meta: Callable[[str, int, int], None] | None = None,
+        bitrate_mbps: int = 8,
+        max_fps: int = 60,
+        max_size: int = 1920,
+        local_port: int = 27183,
+    ) -> None:
+        self._serial = serial
+        self._on_frame = on_frame
+        self._on_error = on_error
+        self._on_meta = on_device_meta
+        self._bitrate = max(1, bitrate_mbps) * 1_000_000
+        self._max_fps = max(10, min(120, max_fps))
+        self._max_size = max(720, max_size)
+        self._local_port = local_port
+
+        self._stop = threading.Event()
+        self._proc: subprocess.Popen | None = None
+        self._video_sock: socket.socket | None = None
+        self._ctrl_sock: socket.socket | None = None
+        self._ctrl_lock = threading.Lock()
+        self._thread: threading.Thread | None = None
+        self.video_w: int = 1080
+        self.video_h: int = 1920
+        self.device_name: str = ""
+
+    def start(self) -> None:
+        if not SCRCPY_SERVER_LOCAL.exists():
+            raise RuntimeError(f"缺少 scrcpy-server 文件：{SCRCPY_SERVER_LOCAL}")
+        adb_exe = find_adb()
+        if not adb_exe:
+            raise RuntimeError("未检测到 adb，手机镜像模式需要 ADB（有线或无线调试）")
+
+        self._stop.clear()
+        self._thread = threading.Thread(
+            target=self._run, daemon=True, name="scrcpy-host"
+        )
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        for s in (self._video_sock, self._ctrl_sock):
+            if s is not None:
+                try:
+                    s.close()
+                except OSError:
+                    pass
+        self._video_sock = None
+        self._ctrl_sock = None
+        if self._proc is not None:
+            try:
+                self._proc.terminate()
+                self._proc.wait(timeout=2.0)
+            except Exception:
+                try:
+                    self._proc.kill()
+                except Exception:
+                    pass
+            self._proc = None
+        remove_forward(self._serial, self._local_port)
+
+    # ---- control injection (Android 3-button nav + touch + keyboard) --------
+    def send_nav_back(self) -> None:
+        self.send_keycode(AKEYCODE_BACK)
+
+    def send_nav_home(self) -> None:
+        self.send_keycode(AKEYCODE_HOME)
+
+    def send_nav_recents(self) -> None:
+        self.send_keycode(AKEYCODE_APP_SWITCH)
+
+    def send_keycode(self, keycode: int, meta_state: int = 0) -> None:
+        """Inject Android KeyEvent down + up (works in gesture nav & 3-button nav!)."""
+        for action in (ACTION_DOWN, ACTION_UP):
+            pkt = struct.pack(">BBiii", TYPE_INJECT_KEYCODE, action, keycode, 0, meta_state)
+            self._send_ctrl(pkt)
+
+    def send_text(self, text: str) -> None:
+        if not text:
+            return
+        raw = text.encode("utf-8")
+        pkt = struct.pack(">BI", TYPE_INJECT_TEXT, len(raw)) + raw
+        self._send_ctrl(pkt)
+
+    def send_touch(self, action: int, nx: float, ny: float,
+                   buttons: int = 1) -> None:
+        """Inject touch at normalized (0..1, 0..1) coordinates."""
+        px = max(0, min(self.video_w - 1, int(nx * self.video_w)))
+        py = max(0, min(self.video_h - 1, int(ny * self.video_h)))
+        pressure = 0xFFFF if action in (ACTION_DOWN, ACTION_MOVE) else 0
+        # scrcpy v2+/v3+ INJECT_TOUCH_EVENT (32 bytes):
+        # type(1) action(1) pointerId(8) x(4) y(4) w(2) h(2) pressure(2) actionBtn(4) buttons(4)
+        pkt = struct.pack(
+            ">BBQiiHHHII",
+            TYPE_INJECT_TOUCH_EVENT,
+            action,
+            POINTER_ID_MOUSE,
+            px,
+            py,
+            self.video_w,
+            self.video_h,
+            pressure,
+            buttons,
+            buttons if action != ACTION_UP else 0,
+        )
+        self._send_ctrl(pkt)
+
+    def send_scroll(self, nx: float, ny: float, hscroll: float, vscroll: float) -> None:
+        px = max(0, min(self.video_w - 1, int(nx * self.video_w)))
+        py = max(0, min(self.video_h - 1, int(ny * self.video_h)))
+        # scrcpy v2+/v3+ scroll uses fixed-point int16 (-1..1 -> -32768..32767)
+        hs = max(-32768, min(32767, int(hscroll * 32767)))
+        vs = max(-32768, min(32767, int(vscroll * 32767)))
+        pkt = struct.pack(
+            ">BiiHHhhI",
+            TYPE_INJECT_SCROLL_EVENT,
+            px,
+            py,
+            self.video_w,
+            self.video_h,
+            hs,
+            vs,
+            0,
+        )
+        self._send_ctrl(pkt)
+
+    def _send_ctrl(self, pkt: bytes) -> None:
+        with self._ctrl_lock:
+            s = self._ctrl_sock
+            if s is None:
+                return
+            try:
+                s.sendall(pkt)
+            except OSError as exc:
+                log.debug("scrcpy ctrl send failed: %s", exc)
+
+    # ---- main streaming loop ------------------------------------------------
+    def _run(self) -> None:
+        try:
+            if not push_file(self._serial, str(SCRCPY_SERVER_LOCAL), SCRCPY_SERVER_REMOTE):
+                raise RuntimeError("adb push scrcpy-server 失败")
+
+            scid = 0x1A2B3C4D
+            socket_name = f"localabstract:scrcpy_{scid:08x}"
+            if not setup_forward(self._serial, self._local_port, socket_name):
+                raise RuntimeError("adb forward scrcpy 端口失败")
+
+            ver = _detect_scrcpy_jar_version(SCRCPY_SERVER_LOCAL)
+            adb_exe = find_adb()
+            assert adb_exe is not None
+            cmd = [
+                adb_exe, "-s", self._serial, "shell",
+                f"CLASSPATH={SCRCPY_SERVER_REMOTE}",
+                "app_process", "/", "com.genymobile.scrcpy.Server", ver,
+                f"scid={scid:08x}",
+                "tunnel_forward=true",
+                "audio=false",
+                "control=true",
+                "video_codec=h264",
+                f"video_bit_rate={self._bitrate}",
+                f"max_fps={self._max_fps}",
+                f"max_size={self._max_size}",
+                "send_device_meta=true",
+                "send_codec_meta=true",
+                "send_frame_meta=true",
+            ]
+            log.info("Starting scrcpy-server v%s on %s", ver, self._serial)
+            self._proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            threading.Thread(
+                target=self._log_server, args=(self._proc,),
+                daemon=True, name="scrcpy-srv-log",
+            ).start()
+
+            # Connect video socket, then control socket
+            self._video_sock = self._connect_with_retry(self._local_port, expect_dummy=True)
+            self._ctrl_sock = self._connect_with_retry(self._local_port, expect_dummy=False)
+
+            # Read device metadata (64 bytes name) + codec metadata (12 bytes: codec_id, w, h)
+            name_raw = self._recv_exact(self._video_sock, 64)
+            self.device_name = name_raw.split(b"\x00", 1)[0].decode("utf-8", errors="replace")
+            codec_id, w, h = struct.unpack(">III", self._recv_exact(self._video_sock, 12))
+            self.video_w, self.video_h = max(1, w), max(1, h)
+            log.info("scrcpy connected: device=%r codec=0x%08x %dx%d",
+                     self.device_name, codec_id, self.video_w, self.video_h)
+            if self._on_meta:
+                self._on_meta(self.device_name, self.video_w, self.video_h)
+
+            codec_name = "hevc" if codec_id == 0x68323635 else "h264"
+            ctx = av.CodecContext.create(codec_name, "r")
+            ctx.thread_type = "SLICE"
+
+            config_buf = b""
+            while not self._stop.is_set():
+                # Frame meta header: 8-byte PTS/flags + 4-byte packet size
+                hdr = self._recv_exact(self._video_sock, 12)
+                pts_flags, pkt_size = struct.unpack(">QI", hdr)
+                if pkt_size == 0 or pkt_size > 16 * 1024 * 1024:
+                    continue
+                payload = self._recv_exact(self._video_sock, pkt_size)
+                is_config = bool(pts_flags & (1 << 63))
+                if is_config:
+                    config_buf = payload
+                    continue
+                data = config_buf + payload if config_buf else payload
+                if config_buf:
+                    config_buf = b""
+                try:
+                    packets = ctx.parse(data)
+                    if not packets:
+                        packets = [av.Packet(data)]
+                    for pkt in packets:
+                        for frame in ctx.decode(pkt):
+                            rgb = frame.to_ndarray(format="rgb24")
+                            fh, fw = rgb.shape[0], rgb.shape[1]
+                            if (fw, fh) != (self.video_w, self.video_h):
+                                self.video_w, self.video_h = fw, fh
+                                if self._on_meta:
+                                    self._on_meta(self.device_name, fw, fh)
+                            self._on_frame(rgb, fw, fh)
+                except Exception as dec_err:
+                    log.debug("scrcpy decode frame err: %s", dec_err)
+        except Exception as exc:
+            if not self._stop.is_set():
+                log.error("scrcpy session failed: %s", exc)
+                if self._on_error:
+                    self._on_error(str(exc))
+        finally:
+            self.stop()
+
+    def _connect_with_retry(self, port: int, expect_dummy: bool) -> socket.socket:
+        deadline = time.monotonic() + 8.0
+        last_err: Exception | None = None
+        while time.monotonic() < deadline and not self._stop.is_set():
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            s.settimeout(5.0)
+            try:
+                s.connect(("127.0.0.1", port))
+                s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                if expect_dummy:
+                    dummy = s.recv(1)
+                    if not dummy:
+                        s.close()
+                        time.sleep(0.15)
+                        continue
+                return s
+            except OSError as exc:
+                last_err = exc
+                s.close()
+                time.sleep(0.15)
+        raise RuntimeError(f"连接 scrcpy-server 超时 ({last_err})")
+
+    def _recv_exact(self, sock: socket.socket, n: int) -> bytes:
+        buf = bytearray()
+        while len(buf) < n:
+            chunk = sock.recv(n - len(buf))
+            if not chunk:
+                raise ConnectionError("scrcpy socket closed")
+            buf.extend(chunk)
+        return bytes(buf)
+
+    @staticmethod
+    def _log_server(proc: subprocess.Popen) -> None:
+        if proc.stdout is None:
+            return
+        for line in proc.stdout:
+            s = line.strip()
+            if s:
+                log.info("[scrcpy-server] %s", s)

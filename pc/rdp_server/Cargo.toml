@@ -1,0 +1,37 @@
+[package]
+name = "screenconnect-rdp-server"
+version = "0.1.0"
+edition = "2024"
+description = "Lightweight self-contained Windows RDP server for ScreenConnect built on ironrdp-server"
+
+[dependencies]
+anyhow = "1.0"
+async-trait = "0.1"
+bytes = "1"
+clap = { version = "4.6", features = ["derive"] }
+ironrdp-displaycontrol = "0.12.0"
+ironrdp-graphics = "0.12.0"
+ironrdp-pdu = "0.12.0"
+ironrdp-server = { version = "0.15.0", default-features = false, features = ["rayon", "qoi", "qoiz", "nscodec", "rustls-ring"] }
+rcgen = "0.14"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-std", "io-util", "signal"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging", "tls12"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.101.0", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true
+codegen-units = 1

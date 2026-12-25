@@ -1,0 +1,90 @@
+---
+name: CI
+
+on:
+  pull_request:
+    branches:
+      - master
+    types:
+      - opened
+      - synchronize
+      - reopened
+  push:
+    branches:
+      - '**'
+      - '!renovate/**'
+    tags:
+      - '**'
+
+concurrency:
+  group: "${{ github.workflow }}-${{ github.ref }}"
+  cancel-in-progress: true
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # TODO: Win32 build cannot find OpenSSL
+          # - os: windows-latest
+          #   cmake_args: -A Win32
+          - os: windows-latest
+            cmake_args: '-A x64 -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" -DVCPKG_TARGET_TRIPLET=x64-windows'
+            prebuild_cmd: '& "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install expat:x64-windows'
+          - os: windows-11-arm
+            cmake_args: '-A ARM64 -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" -DVCPKG_TARGET_TRIPLET=arm64-windows'
+            prebuild_cmd: '& "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install expat:arm64-windows'
+          - os: macos-latest
+            build_target: macos
+            cmake_args: -DOPENSSL_ROOT_DIR=/usr/local/opt/openssl
+          - os: ubuntu-latest
+            cc: clang
+            cxx: clang++
+            prebuild_cmd: sudo apt-get update && sudo apt-get install -y libexpat1-dev
+          - os: ubuntu-latest
+            cc: gcc
+            cxx: g++
+            prebuild_cmd: sudo apt-get update && sudo apt-get install -y libexpat1-dev
+          - os: ubuntu-24.04-arm
+            cc: clang
+            cxx: clang++
+            prebuild_cmd: sudo apt-get update && sudo apt-get install -y libexpat1-dev
+          - os: ubuntu-24.04-arm
+            cc: gcc
+            cxx: g++
+            prebuild_cmd: sudo apt-get update && sudo apt-get install -y libexpat1-dev
+          - os: ubuntu-latest
+            cc: clang
+            cxx: clang++
+            cmake_args: -DUSE_MBEDTLS=ON
+            prebuild_cmd: sudo apt-get update && sudo apt-get install -y libmbedtls-dev libexpat1-dev
+          - os: ubuntu-latest
+            cc: gcc
+            cxx: g++
+            cmake_args: -DUSE_MBEDTLS=ON
+            prebuild_cmd: sudo apt-get update && sudo apt-get install -y libmbedtls-dev libexpat1-dev
+    runs-on: ${{ matrix.os }}
+    name: Build
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          submodules: recursive
+
+      - name: Prebuild
+        if: matrix.prebuild_cmd
+        run: |
+          ${{ matrix.prebuild_cmd }}
+
+      - name: Build Debug
+        run: |
+          mkdir build_debug
+          cmake ${{ matrix.cmake_args }} -DCMAKE_BUILD_TYPE=Debug -B build_debug -S .
+          cmake --build build_debug --config Debug
+
+      - name: Build Release
+        run: |
+          mkdir build_release
+          cmake ${{ matrix.cmake_args }} -DCMAKE_BUILD_TYPE=Release -B build_release -S .
+          cmake --build build_release --config Release

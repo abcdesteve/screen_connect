@@ -22,8 +22,14 @@ from qfluentwidgets import BodyLabel, CardWidget, StrongBodyLabel
 
 _DASH = "--"
 # mode key (models.Mode value) -> display text
-_MODES = {"share": "共享", "mirror": "镜像", "extend": "拓展",
-          "closed": "关闭"}
+_MODES = {
+    "closed": "关闭",
+    "phone_mirror": "手机镜像",
+    "pc_mirror": "电脑镜像",
+    "mirror": "电脑镜像",
+    "extend": "拓展",
+    "share": "共享",
+}
 # mild threshold: rtt past this turns amber; red is reserved for drops
 _RTT_WARN_MS = 100
 _WARN = "#e8a33d"

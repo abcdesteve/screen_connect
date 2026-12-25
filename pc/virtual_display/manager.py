@@ -39,18 +39,21 @@ class VirtualDisplaySession:
         self._thread: threading.Thread | None = None
         self.info: device.DisplayInfo | None = None
         self.driver_index: int | None = None
+        self.orientation: int = 0  # DMDO_0..3
 
     # ---- lifecycle --------------------------------------------------------
     def start(self) -> device.DisplayInfo:
         """Create the display with WxH and start keep-alive.
 
-        The driver's built-in mode list covers common resolutions;
-        custom registry presets are not used (they are a separate
-        ParsecVDD panel feature and would need admin rights).
-        Raises RuntimeError with a fix on failure.
+        Handles portrait target resolutions (height > width) cleanly by
+        selecting the matching landscape driver mode (height x width) and
+        then rotating the display in-place via DMDO_90.
         """
         if self.width <= 0 or self.height <= 0:
             raise RuntimeError("虚拟屏尺寸无效：宽高必须为正数")
+        want_portrait = self.height > self.width
+        base_w = max(self.width, self.height)
+        base_h = min(self.width, self.height)
         if not vdd.is_installed():
             diag = vdd.diagnose()
             detail = "；".join(diag["recommendations"][:2]) or "未知原因"
@@ -83,11 +86,6 @@ class VirtualDisplaySession:
             if dev is not None:
                 break
         if dev is None:
-            # Fallback: find_vdd_display matches on the ADAPTER-level
-            # DeviceID, which lags behind attach when several sessions
-            # add displays back-to-back (single-session flow sees it in
-            # time, multi-session does not). The two-level query sees the
-            # monitor immediately; match it on the driver index just added.
             deadline = time.monotonic() + 4.0
             while dev is None and time.monotonic() < deadline:
                 time.sleep(0.25)
@@ -107,58 +105,106 @@ class VirtualDisplaySession:
                 self.x = primary.x + primary.width
                 self.y = 0
 
-        # If the created display is not already at the requested mode,
-        # apply it explicitly (some VDD builds attach at a default mode).
-        # Right after attach EnumDisplaySettingsEx can transiently fail
-        # ("Cannot read current mode"), so retry with a short pause,
-        # refreshing the actual mode between attempts.
-        def _matches_requested(d: DisplayInfo) -> bool:
-            return (self.width, self.height) == (d.width, d.height) \
-                and self.x == d.x and self.y == d.y \
-                and (not self.hz or self.hz == d.hz)
+        # Resolve driver-supported landscape mode (Parsec VDD exposes landscape
+        # modes natively; portrait is applied via DMDO_90 rotation right after).
+        supported = device.supported_modes(dev.device)
+        target_w, target_h, target_hz = base_w, base_h, self.hz
+        if supported and (base_w, base_h) not in {(w, h) for w, h, _ in supported}:
+            nearest = device.nearest_supported_mode(supported, base_w, base_h, self.hz)
+            if nearest is not None:
+                log.warning(
+                    "mode %dx%d@%sHz not supported by %s; nearest "
+                    "supported mode %dx%d@%dHz — applying it",
+                    base_w, base_h, self.hz or "cur",
+                    dev.device, nearest[0], nearest[1], nearest[2])
+                target_w, target_h, target_hz = nearest
+
+        def _matches_requested(d: device.DisplayInfo) -> bool:
+            exp_w = target_h if want_portrait else target_w
+            exp_h = target_w if want_portrait else target_h
+            return (exp_w, exp_h) == (d.width, d.height) \
+                and self.x == d.x and self.y == d.y
 
         if not _matches_requested(dev):
-            # The driver's mode list may not contain the requested mode
-            # (many VDD builds lack 2560x1600). Query it once and degrade
-            # to the nearest supported mode instead of failing the whole
-            # mode change — a display without the exact mode is still a
-            # usable extend target (content is scaled/cropped by us).
-            supported = device.supported_modes(dev.device)
-            if supported and (self.width, self.height) \
-                    not in {(w, h) for w, h, _ in supported}:
-                nearest = device.nearest_supported_mode(
-                    supported, self.width, self.height)
-                if nearest is not None:
-                    log.warning(
-                        "mode %dx%d@%sHz not supported by %s; nearest "
-                        "supported mode %dx%d@%dHz — applying it",
-                        self.width, self.height, self.hz or "cur",
-                        dev.device, nearest[0], nearest[1], nearest[2])
-                    self.width, self.height, self.hz = nearest
             for attempt in range(3):
-                if device.set_mode(dev.index, self.width, self.height,
-                                   self.hz, x=self.x, y=self.y,
+                if device.set_mode(dev.index, target_w, target_h,
+                                   target_hz, x=self.x, y=self.y,
+                                   orientation=0,
                                    device_name=dev.device):
                     dev = (device.find_vdd_display_by_driver_index(
                                self.driver_index) or dev)
                     break
                 log.warning(
-                    "mode change failed (attempt %d); display stays "
-                    "%dx%d@%sHz", attempt + 1, dev.width, dev.height,
-                    self.hz or dev.hz)
+                    "mode change failed (attempt %d); display stays %dx%d@%sHz",
+                    attempt + 1, dev.width, dev.height, target_hz or dev.hz)
                 time.sleep(1.0)
                 dev = (device.find_vdd_display_by_driver_index(
                            self.driver_index) or dev)
-            if not _matches_requested(dev):
-                log.warning(
-                    "giving up on mode change; display stays %dx%d@%sHz "
-                    "at (%d,%d)", dev.width, dev.height,
-                    self.hz or dev.hz, dev.x, dev.y)
 
-        log.info("virtual display %s at (%s,%s) %sx%s@%sHz ready",
-                 dev.device, self.x, self.y, self.width, self.height,
-                 self.hz or dev.hz)
+        if want_portrait:
+            if device.rotate_display(dev.device, 1, x=self.x, y=self.y):
+                self.orientation = 1
+                time.sleep(0.35)
+                dev = (device.find_vdd_display_by_driver_index(
+                           self.driver_index) or dev)
+
+        self.info = dev
+        self.width = dev.width
+        self.height = dev.height
+        log.info("virtual display %s at (%s,%s) %sx%s@%sHz orient=%d ready",
+                 dev.device, dev.x, dev.y, dev.width, dev.height,
+                 dev.hz or target_hz, dev.orientation)
         return dev
+
+    def rotate(self, w: int, h: int, rotation_deg: int | None = None) -> device.DisplayInfo | None:
+        """Synchronously rotate this live virtual display to match Android's
+        new orientation WITHOUT unplugging/recreating the monitor.
+
+        w, h: new Android physical dimensions (already swapped on rotation).
+        rotation_deg: Android Display.rotation in degrees (0, 90, 180, 270)
+                      if reported; otherwise inferred from w vs h.
+        """
+        if self.info is None or self.driver_index is None:
+            return None
+        dev = device.find_vdd_display_by_driver_index(self.driver_index) or self.info
+        want_portrait = h > w
+
+        if rotation_deg is not None:
+            deg = int(rotation_deg) % 360
+            # Map Android surface rotation to Windows DMDO orientation while
+            # guaranteeing portrait/landscape parity matches (w, h).
+            orient = {0: 0, 90: 1, 180: 2, 270: 3}.get(deg, 1 if want_portrait else 0)
+            if want_portrait and orient in (0, 2):
+                orient = 1 if deg in (0, 90) else 3
+            elif not want_portrait and orient in (1, 3):
+                orient = 0 if deg in (0, 90) else 2
+        else:
+            orient = 1 if want_portrait else 0
+
+        if dev.orientation == orient and (dev.width > dev.height) == (w >= h):
+            self.info = dev
+            return dev
+
+        if device.rotate_display(dev.device, orient, x=self.x, y=self.y):
+            self.orientation = orient
+            # Wait briefly for Windows GDI/DWM mode store to settle
+            deadline = time.monotonic() + 2.0
+            updated = dev
+            while time.monotonic() < deadline:
+                time.sleep(0.2)
+                cand = device.find_vdd_display_by_driver_index(self.driver_index)
+                if cand is not None and (cand.width > cand.height) == (w >= h):
+                    updated = cand
+                    break
+            self.info = updated
+            self.width = updated.width
+            self.height = updated.height
+            log.info("virtual display %s rotated in-place -> %dx%d orient=%d at (%d,%d)",
+                     updated.device, updated.width, updated.height,
+                     updated.orientation, updated.x, updated.y)
+            return updated
+        log.warning("in-place rotation of %s to orient=%d failed", dev.device, orient)
+        return None
 
     def _keep_alive_loop(self) -> None:
         while not self._stop.is_set():

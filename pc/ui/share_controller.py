@@ -1,248 +1,255 @@
-"""Share-mode controller: the tablet screen IS a VDD virtual display.
-
-A virtual display with the tablet's resolution is created beside the
-primary monitor; the Android screen maps onto it 1:1 (same resolution, so
-normalized 0..1 coordinates line up pixel for pixel).
-
-Semantics:
-  * the physical cursor entering the virtual display's rectangle binds
-    focus to the tablet ({'t':'cross','to':'tablet'} -> tablet shows its
-    overlay); leaving the rectangle releases focus ({'t':'cross','to':'pc'});
-  * while inside, mouse/keyboard events are forwarded to the tablet as
-    normalized virtual input (vmouse/vclick/vwheel/vkey); outside, the PC
-    keeps the events and behaves normally;
-  * clipboard changes sync both ways ({'t':'clipboard','text':...}).
+"""Share-mode controller: tablet-sized Parsec VDD virtual display (no full stream),
+cursor cross-over to Android, floating Windows app overlays for apps dragged onto
+the virtual screen, Android input-focus detection + dual IME forwarding, and
+in-place virtual display rotation when Android rotates!
 """
 from __future__ import annotations
 
 import ctypes
 import logging
-import threading
 
+from adb import inject_android_keycode
+from models import ImeMode
 from virtual_display import VirtualDisplaySession
+from .share_window_tracker import ShareWindowTracker
 
 log = logging.getLogger("screenconnect.share")
 
 user32 = ctypes.windll.user32
-kernel32 = ctypes.windll.kernel32
+_VDD_HZ = 60
 
-CF_UNICODETEXT = 13
-GMEM_MOVEABLE = 0x0002
-_VDD_HZ = 60        # virtual display refresh for the share screen
-_CLIP_POLL = 0.5    # s between clipboard sequence checks
+# Map Windows virtual key names -> Android KeyEvent keycodes (for ADB native IME)
+_VK_TO_AKEYCODE: dict[str, int] = {
+    "Enter": 66,
+    "Backspace": 67,
+    "Tab": 61,
+    "Space": 62,
+    "Escape": 111,
+    "Delete": 112,
+    "ArrowUp": 19,
+    "ArrowDown": 20,
+    "ArrowLeft": 21,
+    "ArrowRight": 22,
+    "Home": 122,
+    "End": 123,
+}
 
 
 class _POINT(ctypes.Structure):
     _fields_ = [("x", ctypes.c_int), ("y", ctypes.c_int)]
 
 
-# ---- win32 clipboard prototypes (64-bit safe) -------------------------------
-kernel32.GlobalAlloc.restype = ctypes.c_void_p
-kernel32.GlobalAlloc.argtypes = [ctypes.c_uint, ctypes.c_size_t]
-kernel32.GlobalLock.restype = ctypes.c_void_p
-kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
-kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
-kernel32.GlobalFree.restype = ctypes.c_void_p
-kernel32.GlobalFree.argtypes = [ctypes.c_void_p]
-kernel32.GlobalSize.restype = ctypes.c_size_t
-kernel32.GlobalSize.argtypes = [ctypes.c_void_p]
-user32.GetClipboardSequenceNumber.restype = ctypes.c_uint
-user32.OpenClipboard.restype = ctypes.c_bool
-user32.OpenClipboard.argtypes = [ctypes.c_void_p]
-user32.CloseClipboard.restype = ctypes.c_bool
-user32.EmptyClipboard.restype = ctypes.c_bool
-user32.SetClipboardData.restype = ctypes.c_void_p
-user32.SetClipboardData.argtypes = [ctypes.c_uint, ctypes.c_void_p]
-user32.GetClipboardData.restype = ctypes.c_void_p
-user32.GetClipboardData.argtypes = [ctypes.c_uint]
-user32.IsClipboardFormatAvailable.restype = ctypes.c_bool
-user32.IsClipboardFormatAvailable.argtypes = [ctypes.c_uint]
-
-
-def _write_clipboard(text: str) -> bool:
-    try:
-        import win32clipboard
-        win32clipboard.OpenClipboard()
-        try:
-            win32clipboard.EmptyClipboard()
-            win32clipboard.SetClipboardText(text,
-                                            win32clipboard.CF_UNICODETEXT)
-        finally:
-            win32clipboard.CloseClipboard()
-        return True
-    except Exception:
-        pass
-    return _write_clipboard_ctypes(text)
-
-
-def _write_clipboard_ctypes(text: str) -> bool:
-    """ctypes fallback: allocate a moveable global and hand it over."""
-    data = text.encode("utf-16-le") + b"\x00\x00"
-    h_mem = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(data))
-    if not h_mem:
-        return False
-    p_mem = kernel32.GlobalLock(h_mem)
-    if not p_mem:
-        kernel32.GlobalFree(h_mem)
-        return False
-    try:
-        ctypes.memmove(p_mem, data, len(data))
-    finally:
-        kernel32.GlobalUnlock(h_mem)
-    if not user32.OpenClipboard(None):
-        kernel32.GlobalFree(h_mem)
-        return False
-    try:
-        user32.EmptyClipboard()
-        if not user32.SetClipboardData(CF_UNICODETEXT, h_mem):
-            kernel32.GlobalFree(h_mem)
-            return False
-    finally:
-        user32.CloseClipboard()
-    return True  # ownership handed to the clipboard; do NOT free it
-
-
-def _read_clipboard() -> str | None:
-    try:
-        import win32clipboard
-        win32clipboard.OpenClipboard()
-        try:
-            if win32clipboard.IsClipboardFormatAvailable(
-                    win32clipboard.CF_UNICODETEXT):
-                return win32clipboard.GetClipboardData(
-                    win32clipboard.CF_UNICODETEXT)
-        finally:
-            win32clipboard.CloseClipboard()
-    except Exception:
-        pass
-    return _read_clipboard_ctypes()
-
-
-def _read_clipboard_ctypes() -> str | None:
-    if not user32.OpenClipboard(None):
-        return None
-    try:
-        if not user32.IsClipboardFormatAvailable(CF_UNICODETEXT):
-            return None
-        h = user32.GetClipboardData(CF_UNICODETEXT)
-        if not h:
-            return None
-        p = kernel32.GlobalLock(h)
-        if not p:
-            return None
-        try:
-            raw = ctypes.string_at(p, kernel32.GlobalSize(h))
-        finally:
-            kernel32.GlobalUnlock(h)  # must be paired with GlobalLock
-        return raw.decode("utf-16-le", "ignore").rstrip("\x00") or None
-    finally:
-        user32.CloseClipboard()
-
-
 class ShareController:
-    """Share mode: owns the tablet-sized VDD and routes input/clipboard."""
+    """Share mode: owns tablet-sized VDD, routes cursor/keys, and tracks floating PC windows."""
 
-    def __init__(self, host, monitor, settings,
-                 on_error=None) -> None:
-        """on_error: callable(str) invoked when a user-visible failure
-        happened (e.g. declined elevation) so the UI can show a message."""
+    def __init__(self, host, monitor, settings, on_error=None,
+                 on_ime_proxy_toggle=None, get_adb_serial=None) -> None:
         self._host = host
         self._monitor = monitor
         self._settings = settings
         self._on_error = on_error
+        self._on_ime_proxy_toggle = on_ime_proxy_toggle
+        self._get_adb_serial = get_adb_serial
+
         self._tablet_w = 0
         self._tablet_h = 0
+        self._tablet_rotation = 0
         self._vdd: VirtualDisplaySession | None = None
-        # virtual display geometry (x, y, w, h); (0,0,0,0) when absent
         self._vdd_rect = (0, 0, 0, 0)
-        self._vdd_monitor = -1  # index into enum_monitors(), -1 = not found
+        self._vdd_monitor = -1
         self._on_tablet = False
-        self._cursor_x = 0
-        self._cursor_y = 0
-        # PC -> tablet clipboard sync
-        self._clip_thread: threading.Thread | None = None
-        self._clip_stop = threading.Event()
-        self._clip_seq = 0
-        # last text received FROM the tablet (avoids echoing our own write)
-        self._clip_last_from_tablet: str | None = None
+        self._android_editable_focus = False
+        self._cursor_x = 0.0
+        self._cursor_y = 0.0
+        self._tracker = ShareWindowTracker(
+            host,
+            fps=settings.share_window_fps,
+            quality=settings.share_window_quality,
+        )
 
-    # ---- virtual display lifecycle ------------------------------------------
     @property
     def is_live(self) -> bool:
         return self._vdd is not None
 
+    @property
+    def vdd_rect(self) -> tuple[int, int, int, int]:
+        return self._vdd_rect
+
     def tablet_size(self) -> tuple[int, int]:
-        """Last reported tablet resolution (0,0) when unknown."""
         return self._tablet_w, self._tablet_h
 
-    def enter(self, w: int, h: int) -> bool:
-        """Create the tablet-sized VDD beside the primary monitor.
+    def set_tablet_size(self, w: int, h: int, rotation: int = 0) -> None:
+        if w > 0 and h > 0:
+            self._tablet_w, self._tablet_h = w, h
+            self._tablet_rotation = rotation
 
-        Mirrors _enter_extend()'s flow: session creation with WxH -> start()
-        -> resolve the capture monitor index. No registry preset is needed:
-        the driver's built-in mode list covers tablet resolutions.
-        Returns False when the display could not be created.
-        """
-        if not w or not h:
-            return False
+    # ---- virtual display lifecycle ------------------------------------------
+    def enter(self, w: int, h: int, rotation: int = 0) -> bool:
+        """Create tablet-sized Parsec VDD beside primary monitor and start floating window tracker."""
+        if w <= 0 or h <= 0:
+            w = self._tablet_w or self._settings.extend_w
+            h = self._tablet_h or self._settings.extend_h
         if self._vdd is not None and (w, h) == (self._tablet_w, self._tablet_h):
-            return True  # already live at this size
+            return True
         self._tablet_w, self._tablet_h = w, h
-        self._stop_session()  # tear down a stale/different session first
+        self._tablet_rotation = rotation
+        self._stop_session()
+
         x, y = self._placement()
-        session = VirtualDisplaySession(width=w, height=h, hz=_VDD_HZ,
-                                        x=x, y=y)
+        session = VirtualDisplaySession(width=w, height=h, hz=_VDD_HZ, x=x, y=y)
         try:
             dev = session.start()
-        except Exception as exc:  # driver missing / admin needed / timeout
+        except Exception as exc:
             log.error("share: virtual display failed: %s", exc)
             self._vdd = None
+            if self._on_error:
+                self._on_error(f"共享模式创建虚拟屏失败：{exc}")
             return False
+
         self._vdd = session
         self._vdd_rect = (dev.x, dev.y, dev.width, dev.height)
-        # find the capture index whose rect IS the virtual display
-        # (enum_monitors is left-most first; don't guess the position)
-        self._vdd_monitor = -1
-        try:
-            from capture.dxgi_capture import enum_monitors
-            for i, m in enumerate(enum_monitors()):
-                if m["rect"] == self._vdd_rect:
-                    self._vdd_monitor = i
-                    break
-        except Exception as exc:
-            log.warning("share: monitor lookup failed: %s", exc)
+        self._refresh_monitor_index()
         log.info("share: virtual display at (%s,%s) %sx%s (capture idx %s)",
                  dev.x, dev.y, dev.width, dev.height, self._vdd_monitor)
-        self.set_clipboard_watcher()
-        self._sync_cross_state()  # cursor may already sit inside the rect
+        # Start streaming any Windows apps dragged onto the virtual screen
+        self._tracker.start(self._vdd_rect)
+        self._sync_cross_state()
         return True
 
     def leave(self) -> None:
-        """Leave share mode: drop the VDD and the clipboard watcher."""
         if self._on_tablet:
-            # tell the tablet to hide its overlay again
             self._host.send_json({"t": "cross", "to": "pc"})
-        self._stop_clipboard_watcher()
+        self._tracker.stop()
         self._stop_session()
         self._on_tablet = False
-        self._clip_last_from_tablet = None
+        self._android_editable_focus = False
+        if self._on_ime_proxy_toggle:
+            self._on_ime_proxy_toggle(False)
 
     def reset(self) -> None:
-        """Tablet went away: forget sizes/geometry (leave if live)."""
         self.leave()
-        self._tablet_w = self._tablet_h = 0
+        self._tablet_w = self._tablet_h = self._tablet_rotation = 0
 
-    def set_tablet_size(self, w: int, h: int) -> None:
-        """Remember the tablet size; main_window calls enter() afterwards."""
+    # ---- rotation (in-place VDD rotation without flicker!) ------------------
+    def on_rotate(self, w: int, h: int, rotation: int | None = None) -> None:
+        """Android rotated -> synchronously rotate the Share Mode VDD in-place!"""
+        if w <= 0 or h <= 0:
+            return
         self._tablet_w, self._tablet_h = w, h
+        if rotation is not None:
+            self._tablet_rotation = rotation
+        if self._vdd is None:
+            return
+        log.info("share: tablet rotated -> %sx%s (rot=%s)", w, h, rotation)
+        updated = self._vdd.rotate(w, h, rotation)
+        if updated is not None:
+            self._vdd_rect = (updated.x, updated.y, updated.width, updated.height)
+            self._refresh_monitor_index()
+            self._tracker.update_vdd_rect(self._vdd_rect)
+            self._sync_cross_state()
+        else:
+            # Fallback to recreate if driver rejected in-place rotation
+            self.enter(w, h, rotation or 0)
 
-    # ---- geometry --------------------------------------------------------------
+    # ---- Android input focus + floating window reverse input ----------------
+    def on_android_focus(self, editable: bool) -> None:
+        """Android AccessibilityService reports whether an Android input field is focused."""
+        self._android_editable_focus = editable
+        self._update_ime_proxy()
+
+    def on_share_window_input(self, data: dict) -> None:
+        self._tracker.handle_android_input(data)
+
+    # ---- PC mouse / keyboard routing ----------------------------------------
+    def on_mouse(self, name: str, x: float, y: float, delta: int = 0) -> None:
+        if self._vdd is None:
+            return
+        self._cursor_x, self._cursor_y = x, y
+        pos = self._resolve(x, y)
+        if pos is None:
+            if self._on_tablet:
+                self._on_tablet = False
+                self._host.send_json({"t": "cross", "to": "pc"})
+                self._update_ime_proxy()
+            return
+
+        # If a Windows app is covering this pixel on the VDD, let Windows handle
+        # the cursor natively (and only penetrate to Android on empty VDD space!)
+        if self._point_hits_vdd_window(x, y):
+            if self._on_tablet:
+                self._on_tablet = False
+                self._host.send_json({"t": "cross", "to": "pc"})
+                self._update_ime_proxy()
+            return
+
+        if not self._on_tablet:
+            self._on_tablet = True
+            self._host.send_json({"t": "cross", "to": "tablet"})
+            self._update_ime_proxy()
+
+        nx, ny = pos
+        if name == "move":
+            self._host.send_json({"t": "vmouse", "x": nx, "y": ny})
+        elif name in ("ldown", "rdown", "mdown"):
+            self._host.send_json({
+                "t": "vclick", "x": nx, "y": ny, "down": True,
+                "btn": {"ldown": 0, "rdown": 2, "mdown": 1}[name],
+            })
+        elif name in ("lup", "rup", "mup"):
+            self._host.send_json({
+                "t": "vclick", "x": nx, "y": ny, "down": False,
+                "btn": {"lup": 0, "rup": 2, "mup": 1}[name],
+            })
+        elif name == "wheel":
+            self._host.send_json({"t": "vwheel", "dy": delta})
+
+    def on_key(self, name: str, text: str, down: bool) -> None:
+        # Forward Windows keyboard when cursor is on Android OR Android has active text focus
+        if not (self._on_tablet or self._android_editable_focus):
+            return
+        if self._settings.ime_mode == ImeMode.WINDOWS.value:
+            # Windows IME Proxy bar handles Chinese composition & calls send_committed_text()
+            return
+        # Android IME mode: send via WebSocket (`vkey`) to ScreenConnectImeService;
+        # for special keys without text, also inject native keycode if ADB is connected.
+        if not text and name in _VK_TO_AKEYCODE:
+            serial = self._get_adb_serial() if self._get_adb_serial else None
+            if serial:
+                inject_android_keycode(serial, _VK_TO_AKEYCODE[name])
+                return
+        self._host.send_json({"t": "vkey", "name": name, "text": text, "down": down})
+
+    def send_committed_text(self, text: str) -> None:
+        """Called by WindowsImeProxyWindow when Chinese/text is committed on PC primary monitor."""
+        if text:
+            self._host.send_json({"t": "vkey", "name": "", "text": text, "down": True})
+
+    def send_special_key(self, name: str) -> None:
+        serial = self._get_adb_serial() if self._get_adb_serial else None
+        if serial and name in _VK_TO_AKEYCODE:
+            inject_android_keycode(serial, _VK_TO_AKEYCODE[name])
+            return
+        self._host.send_json({"t": "vkey", "name": name, "text": "", "down": True})
+
+    # ---- internals ----------------------------------------------------------
+    def _update_ime_proxy(self) -> None:
+        if not self._on_ime_proxy_toggle:
+            return
+        should_show = (
+            self._vdd is not None
+            and self._settings.ime_mode == ImeMode.WINDOWS.value
+            and (self._on_tablet or self._android_editable_focus)
+        )
+        self._on_ime_proxy_toggle(should_show)
+
+    def _point_hits_vdd_window(self, x: float, y: float) -> bool:
+        with self._tracker._lock:
+            for w in self._tracker._windows_by_id.values():
+                if w.px <= x < w.px + w.pw and w.py <= y < w.py + w.ph:
+                    return True
+        return False
+
     def _resolve(self, x: float, y: float):
-        """Physical point -> normalized 0..1 over the virtual display.
-
-        Returns None when the point is outside the virtual display
-        rectangle (the PC then keeps the event locally).
-        """
         ox, oy, w, h = self._vdd_rect
         if self._vdd is None or w <= 0 or h <= 0:
             return None
@@ -253,120 +260,40 @@ class ShareController:
         return nx, ny
 
     def _placement(self) -> tuple[int, int]:
-        """(x, y) beside the primary monitor so the VDD rect cannot collide
-        with an existing display."""
         try:
-            from virtual_display import device
-            disp = next((d for d in device.list_displays()
-                         if d.attached and d.width and d.height), None)
-            if disp is not None:
-                return (disp.x + disp.width, disp.y)
+            from virtual_display import device, vdd
+            real = [
+                d for d in device.list_displays()
+                if d.attached and vdd.VDD_DISPLAY_ID not in d.device_id.upper()
+            ]
+            primary = next((d for d in real if d.primary), real[0] if real else None)
+            if primary is not None:
+                return (primary.x + primary.width, primary.y)
         except Exception as exc:
             log.debug("primary monitor lookup failed: %s", exc)
         return (0, 0)
 
-    # ---- wire to the monitor callbacks ----------------------------------------
-    def on_mouse(self, name: str, x: float, y: float, delta: int = 0) -> None:
-        if self._vdd is None:
-            return
-        self._cursor_x, self._cursor_y = x, y
-        pos = self._resolve(x, y)
-        if pos is None:
-            if self._on_tablet:
-                self._on_tablet = False
-                self._host.send_json({"t": "cross", "to": "pc"})
-            return  # outside the virtual display: the PC handles it
-        if not self._on_tablet:
-            self._on_tablet = True
-            self._host.send_json({"t": "cross", "to": "tablet"})
-        nx, ny = pos
-        if name == "move":
-            self._host.send_json({"t": "vmouse", "x": nx, "y": ny})
-        elif name in ("ldown", "rdown", "mdown"):
-            self._host.send_json({"t": "vclick", "x": nx, "y": ny,
-                                  "down": True,
-                                  "btn": {"ldown": 0, "rdown": 2,
-                                          "mdown": 1}[name]})
-        elif name in ("lup", "rup", "mup"):
-            self._host.send_json({"t": "vclick", "down": False,
-                                  "btn": {"lup": 0, "rup": 2, "mup": 1}[name]})
-        elif name == "wheel":
-            self._host.send_json({"t": "vwheel", "dy": delta})
+    def _refresh_monitor_index(self) -> None:
+        self._vdd_monitor = -1
+        try:
+            from capture.dxgi_capture import enum_monitors
+            for i, m in enumerate(enum_monitors()):
+                if m["rect"] == self._vdd_rect:
+                    self._vdd_monitor = i
+                    break
+        except Exception as exc:
+            log.warning("share: monitor lookup failed: %s", exc)
 
-    def on_key(self, name: str, text: str, down: bool) -> None:
-        if not self._on_tablet:
-            return
-        self._host.send_json({"t": "vkey", "name": name, "text": text,
-                              "down": down})
-
-    # ---- tablet -> PC new messages ----------------------------------------------
-    def on_rotate(self, w: int, h: int) -> None:
-        """Tablet rotated: rebuild the virtual display at the new size."""
-        if w <= 0 or h <= 0:
-            return
-        self._tablet_w, self._tablet_h = w, h
-        if self._vdd is None:
-            return  # not sharing right now; size is picked up on enter()
-        log.info("share: tablet rotated -> %sx%s", w, h)
-        self.enter(w, h)
-
-    def on_clipboard(self, text: str) -> None:
-        """Android clipboard change -> write it into the local clipboard.
-
-        Empty text is IGNORED (baseline only): Android 10+ background reads
-        return "" for permission reasons, so an empty report is ambiguous
-        (genuine clear vs background-read failure) and must not wipe the
-        PC clipboard.
-        """
-        self._clip_last_from_tablet = text or None
-        if not text:
-            return
-        if not _write_clipboard(text):
-            log.warning("share: local clipboard write failed")
-
-    # ---- PC -> tablet clipboard sync --------------------------------------------
-    def set_clipboard_watcher(self) -> None:
-        """Start (idempotent) the PC -> tablet clipboard sync watcher.
-
-        Polls GetClipboardSequenceNumber(); on change reads
-        CF_UNICODETEXT and forwards {'t':'clipboard','text':...}.
-        """
-        if self._clip_thread is not None and self._clip_thread.is_alive():
-            return
-        self._clip_stop.clear()
-        self._clip_seq = user32.GetClipboardSequenceNumber()
-        self._clip_thread = threading.Thread(
-            target=self._clip_loop, daemon=True,
-            name="share-clipboard-watcher")
-        self._clip_thread.start()
-
-    def _stop_clipboard_watcher(self) -> None:
-        self._clip_stop.set()
-        thread, self._clip_thread = self._clip_thread, None
-        if thread is not None:
-            thread.join(timeout=1.0)
-
-    def _clip_loop(self) -> None:
-        while not self._clip_stop.wait(_CLIP_POLL):
-            seq = user32.GetClipboardSequenceNumber()
-            if seq == self._clip_seq:
-                continue
-            self._clip_seq = seq
-            text = _read_clipboard()
-            if text and text != self._clip_last_from_tablet:
-                self._host.send_json({"t": "clipboard", "text": text})
-
-    # ---- internals ------------------------------------------------------------
     def _sync_cross_state(self) -> None:
-        """Re-evaluate focus from the CURRENT cursor position (no event)."""
         pt = _POINT()
         if not user32.GetCursorPos(ctypes.byref(pt)):
             return
-        if self._resolve(pt.x, pt.y) is not None:
+        if self._resolve(pt.x, pt.y) is not None and not self._point_hits_vdd_window(pt.x, pt.y):
             self._on_tablet = True
             self._host.send_json({"t": "cross", "to": "tablet"})
         else:
             self._on_tablet = False
+        self._update_ime_proxy()
 
     def _stop_session(self) -> None:
         session, self._vdd = self._vdd, None
@@ -374,6 +301,6 @@ class ShareController:
         self._vdd_monitor = -1
         if session is not None:
             try:
-                session.stop()  # unplug + release handle
+                session.stop()
             except Exception as exc:
                 log.error("share: virtual display removal failed: %s", exc)

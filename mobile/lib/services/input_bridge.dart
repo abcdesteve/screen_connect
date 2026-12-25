@@ -1,24 +1,35 @@
 import 'dart:async';
-import 'dart:typed_data';
 
 import 'package:flutter/services.dart';
 
 import 'app_logger.dart';
 
-/// Native bridges: MotionEvent stream (tablet -> PC) and PC -> Android
-/// injection (overlay cursor, accessibility gestures, IME text).
+/// Native bridges between Dart and Kotlin/C/Rust Android engines:
+///  - `screenconnect/stream` & `screenconnect/stream_events`: RDP + Moonlight dual-protocol streaming
+///  - `screenconnect/share_overlay`: Share Mode floating PC windows (`TYPE_APPLICATION_OVERLAY`)
+///  - `screenconnect/orientation`: background-safe display metrics & auto-rotation sync
+///  - `screenconnect/pen`: Stylus (pressure/tilt/orientation/barrel) & touch -> PC Windows Ink
+///  - `screenconnect/inject`, `screenconnect/ime`, `screenconnect/focus`: Share Mode cursor, IME, focus
+///  - `screenconnect/clipboard`: deduplicated bidirectional clipboard
+///  - `screenconnect/service`: Foreground service keeping Share Mode alive in background
 class InputBridge {
   static const _tag = 'BRIDGE';
 
   static const _penChannel = EventChannel('screenconnect/pen');
-  static const _mediaChannel = MethodChannel('screenconnect/media');
+  static const _streamChannel = MethodChannel('screenconnect/stream');
+  static const _streamEvents = EventChannel('screenconnect/stream_events');
+  static const _shareOverlayChannel = MethodChannel('screenconnect/share_overlay');
+  static const _orientationChannel = MethodChannel('screenconnect/orientation');
+  static const _clipboardChannel = MethodChannel('screenconnect/clipboard');
+  static const _focusChannel = MethodChannel('screenconnect/focus');
+  static const _serviceChannel = MethodChannel('screenconnect/service');
   static const _injectChannel = MethodChannel('screenconnect/inject');
   static const _imeChannel = MethodChannel('screenconnect/ime');
 
   static StreamSubscription<String>? _penSub;
-  static int _feedCount = 0;
+  static StreamSubscription<dynamic>? _streamSub;
 
-  /// Stream of raw JSON payloads ("events": [...]) from MotionEvents.
+  // ---- Stylus / Touch Stream ----
   static Stream<String> get penStream =>
       _penChannel.receiveBroadcastStream().map((e) => e.toString());
 
@@ -27,137 +38,215 @@ class InputBridge {
     _penSub = penStream.listen(
       onEvent,
       onError: (Object e) {
-        AppLogger.instance.error(_tag, 'penStream error',
-            '${e.runtimeType}: $e');
+        AppLogger.instance.error(_tag, 'penStream error', '${e.runtimeType}: $e');
       },
     );
-    AppLogger.instance.info(_tag, 'penStream bound');
   }
 
-  // ---- PC -> Android injection (share mode) ------------------------------
+  // ---- Dual-Protocol Streaming (RDP / Moonlight) ----
+  static void bindStreamEvents(void Function(Map<String, dynamic> ev) onEvent) {
+    _streamSub?.cancel();
+    _streamSub = _streamEvents.receiveBroadcastStream().listen(
+      (dynamic raw) {
+        if (raw is Map) {
+          onEvent(Map<String, dynamic>.from(raw));
+        }
+      },
+      onError: (Object e) {
+        AppLogger.instance.error(_tag, 'streamEvents error', '$e');
+      },
+    );
+  }
+
+  static Future<Map<String, dynamic>> streamStatus() async {
+    try {
+      final raw = await _streamChannel.invokeMethod('status');
+      if (raw is Map) return Map<String, dynamic>.from(raw);
+    } catch (_) {}
+    return {'rdpLoaded': false, 'moonlightLoaded': false, 'activeProtocol': ''};
+  }
+
+  static Future<int?> startStream(Map<String, dynamic> params) async {
+    try {
+      final id = await _streamChannel.invokeMethod('start', params);
+      if (id is int && id >= 0) return id;
+      return null;
+    } catch (e) {
+      AppLogger.instance.error(_tag, 'stream.start failed', '$e');
+      rethrow;
+    }
+  }
+
+  static Future<void> resizeStream(int w, int h) async {
+    try {
+      await _streamChannel.invokeMethod('resize', {'w': w, 'h': h});
+    } catch (_) {}
+  }
+
+  static Future<void> stopStream() async {
+    try {
+      await _streamChannel.invokeMethod('stop');
+    } catch (_) {}
+  }
+
+  // ---- Display Metrics & Background-Safe Rotation ----
+  static Future<Map<String, int>> getDisplayMetrics() async {
+    try {
+      final r = await _orientationChannel.invokeMethod('getMetrics');
+      if (r is Map) {
+        return {
+          'w': (r['w'] as num?)?.toInt() ?? 1920,
+          'h': (r['h'] as num?)?.toInt() ?? 1080,
+          'rotation': (r['rotation'] as num?)?.toInt() ?? 0,
+        };
+      }
+    } catch (_) {}
+    return {'w': 1920, 'h': 1080, 'rotation': 0};
+  }
+
+  static void bindOrientationChannel(void Function(int w, int h, int rotation) onChanged) {
+    _orientationChannel.setMethodCallHandler((MethodCall call) async {
+      if (call.method == 'changed' && call.arguments is Map) {
+        final args = call.arguments as Map;
+        final w = (args['w'] as num?)?.toInt() ?? 0;
+        final h = (args['h'] as num?)?.toInt() ?? 0;
+        final rot = (args['rotation'] as num?)?.toInt() ?? 0;
+        if (w > 0 && h > 0) onChanged(w, h, rot);
+      }
+    });
+  }
+
+  // ---- Share Mode Floating PC Windows ----
+  static void bindShareOverlayInput(void Function(Map<String, dynamic> ev) onInput) {
+    _shareOverlayChannel.setMethodCallHandler((MethodCall call) async {
+      if (call.method == 'input' && call.arguments is Map) {
+        onInput(Map<String, dynamic>.from(call.arguments as Map));
+      }
+    });
+  }
+
+  static Future<void> updateShareWindows(List<dynamic> windows) async {
+    try {
+      await _shareOverlayChannel.invokeMethod('updateWindows', windows);
+    } catch (_) {}
+  }
+
+  static Future<void> pushShareWindowFrame(int windowId, Uint8List jpegBytes) async {
+    try {
+      await _shareOverlayChannel.invokeMethod('pushFrame', {
+        'id': windowId,
+        'bytes': jpegBytes,
+      });
+    } catch (_) {}
+  }
+
+  static Future<void> clearShareWindows() async {
+    try {
+      await _shareOverlayChannel.invokeMethod('clearAll');
+    } catch (_) {}
+  }
+
+  // ---- Foreground Service (Share Mode background persistence) ----
+  static Future<void> startForegroundService() async {
+    try {
+      await _serviceChannel.invokeMethod('start');
+    } catch (_) {}
+  }
+
+  static Future<void> stopForegroundService() async {
+    try {
+      await _serviceChannel.invokeMethod('stop');
+    } catch (_) {}
+  }
+
+  // ---- Android Input Focus Detection ----
+  static void bindFocusChannel(void Function(bool editable) onFocus) {
+    _focusChannel.setMethodCallHandler((MethodCall call) async {
+      if (call.method == 'changed' && call.arguments is Map) {
+        onFocus((call.arguments as Map)['editable'] == true);
+      }
+    });
+  }
+
+  // ---- Bidirectional Clipboard ----
+  static void bindClipboardChannel(void Function(String text, String hash) onChanged) {
+    _clipboardChannel.setMethodCallHandler((MethodCall call) async {
+      if (call.method == 'changed' && call.arguments is Map) {
+        final m = call.arguments as Map;
+        final text = m['text']?.toString() ?? '';
+        final hash = m['hash']?.toString() ?? '';
+        if (text.isNotEmpty) onChanged(text, hash);
+      }
+    });
+  }
+
+  static Future<Map<String, String>> getClipboard() async {
+    try {
+      final r = await _clipboardChannel.invokeMethod('get');
+      if (r is Map) {
+        return {
+          'text': r['text']?.toString() ?? '',
+          'hash': r['hash']?.toString() ?? '',
+        };
+      }
+    } catch (_) {}
+    return {'text': '', 'hash': ''};
+  }
+
+  static Future<void> setClipboard(String text, {String hash = ''}) async {
+    try {
+      await _clipboardChannel.invokeMethod('set', {'text': text, 'hash': hash});
+    } catch (_) {}
+  }
+
+  // ---- Share Mode PC -> Android Cursor / Gesture / IME Injection ----
   static Future<void> showCursor(double x, double y) =>
-      _invoke('inject', 'showCursor', {'x': x, 'y': y});
+      _invoke(_injectChannel, 'showCursor', {'x': x, 'y': y});
 
-  static Future<void> hideCursor() => _invoke('inject', 'hideCursor');
+  static Future<void> hideCursor() => _invoke(_injectChannel, 'hideCursor');
 
-  static Future<void> tap(double x, double y) =>
-      _invoke('inject', 'tap', {'x': x, 'y': y});
+  static Future<void> showOverlay() => _invoke(_injectChannel, 'showOverlay');
 
-  static Future<void> drag(
-          double x0, double y0, double x1, double y1) =>
-      _invoke('inject', 'drag', {'x0': x0, 'y0': y0, 'x1': x1, 'y1': y1});
-
-  static Future<void> scroll(int dy) =>
-      _invoke('inject', 'scroll', {'dy': dy});
-
-  /// Share-mode: PC cursor became a virtual cursor on the tablet.
-  static Future<void> showOverlay() => _invoke('inject', 'showOverlay');
-
-  static Future<void> hideOverlay() => _invoke('inject', 'hideCursor');
+  static Future<void> hideOverlay() => _invoke(_injectChannel, 'hideCursor');
 
   static Future<void> press(double x, double y) =>
-      _invoke('inject', 'tap', {'x': x, 'y': y});
+      _invoke(_injectChannel, 'tap', {'x': x, 'y': y});
 
-  /// Share-mode permission status: {accessibility, overlay, imeEnabled}.
+  static Future<void> drag(double x0, double y0, double x1, double y1) =>
+      _invoke(_injectChannel, 'drag', {'x0': x0, 'y0': y0, 'x1': x1, 'y1': y1});
+
+  static Future<void> scroll(int dy) =>
+      _invoke(_injectChannel, 'scroll', {'dy': dy});
+
   static Future<Map<String, bool>> checkPermissions() async {
-    final r = await _invoke('inject', 'checkPermissions');
+    final r = await _invoke(_injectChannel, 'checkPermissions');
     return Map<String, bool>.from(r as Map);
   }
 
-  static Future<void> openAccessibility() =>
-      _invoke('inject', 'openAccessibility');
+  static Future<void> openAccessibility() => _invoke(_injectChannel, 'openAccessibility');
+  static Future<void> openOverlay() => _invoke(_injectChannel, 'openOverlay');
+  static Future<void> openIme() => _invoke(_injectChannel, 'openIme');
 
-  static Future<void> openOverlay() => _invoke('inject', 'openOverlay');
-
-  static Future<void> openIme() => _invoke('inject', 'openIme');
-
-  // ---- keyboard (PC -> Android), via IME commitText ------------------------
   static Future<void> imeCommit(String text) =>
-      _invoke('ime', 'commit', {'text': text});
+      _invoke(_imeChannel, 'commit', {'text': text});
+
+  static Future<void> imeSpecialKey(String name) =>
+      _invoke(_imeChannel, 'specialKey', {'name': name});
 
   static Future<void> imeAction(int action) =>
-      _invoke('ime', 'action', {'action': action});
+      _invoke(_imeChannel, 'action', {'action': action});
 
-  // ---- video decoder (mirror/extend) ---------------------------------------
-  /// [fps] configures the native decoder's low-latency flags + frame
-  /// pacing (operating rate / synthesized presentation times).
-  static Future<int?> initDecoder(int width, int height, {int fps = 60}) async {
-    final Object? id = await _invoke('media', 'init',
-        {'width': width, 'height': height, 'fps': fps});
-    final ok = id is int;
-    AppLogger.instance.info(_tag, 'media.init ok',
-        'textureId=$id w=$width h=$height fps=$fps ${ok ? "" : "(FAILED: id=$id)"}');
-    return ok ? id : null;
-  }
-
-  /// 喂一帧视频到 MediaCodec(只记计数不记内容)。
-  static Future<void> feedFrame(Uint8List bytes) async {
-    _feedCount++;
-    if (_feedCount % 60 == 1) {
-      AppLogger.instance.debug(_tag, 'feedFrame',
-          '#$_feedCount ${bytes.length}B');
-    }
-    await _invoke('media', 'feed', {'bytes': bytes});
-  }
-
-  /// Ping the media channel: resolves to the live decoder texture id
-  /// (native returns the active texture Long, or -1 when stopped), or
-  /// null when the channel itself is unreachable.
-  static Future<num?> pingMediaChannel() async {
-    try {
-      final r = await _mediaChannel.invokeMethod('ping');
-      AppLogger.instance.debug(_tag, 'media.ping ok', '$r');
-      return r is num ? r : null;
-    } catch (e) {
-      AppLogger.instance.error(_tag, 'media.ping failed',
-          '${e.runtimeType}: $e');
-      return null;
-    }
-  }
-
-  /// Adopt the still-running native decoder (same call as init; the
-  /// native side returns its live texture id instead of -1 when the
-  /// decoder is alive with a dead SurfaceTexture).
-  static Future<num?> restoreDecoder(int width, int height, {int fps = 60}) async {
-    final r = await _invoke('media', 'init',
-        {'width': width, 'height': height, 'fps': fps});
-    // native 可能返回活纹理 id(num) 或 -1(无活解码器);后者归一为 null,
-    // 让调用方走失败分支,而不是把 "-1" 当成纹理 id。
-    final ok = r is num && r >= 0;
-    AppLogger.instance.info(_tag, 'media.restore ok',
-        'textureId=${r ?? "none"} w=$width h=$height fps=$fps ${ok ? "" : "(FAILED)"}');
-    return ok ? r : null;
-  }
-
-  static Future<void> releaseDecoder() async {
-    await _invoke('media', 'release');
-    AppLogger.instance.info(_tag, 'media.release ok');
-  }
-
-  /// 统一 MethodChannel 调用出口:记录每个方法的调用结果与异常。
   static Future<dynamic> _invoke(
-    String channel,
-    String method,
-    [Map<String, dynamic>? args]
-  ) async {
-    final ch = channel == 'media'
-        ? _mediaChannel
-        : channel == 'ime'
-            ? _imeChannel
-            : _injectChannel;
+    MethodChannel ch,
+    String method, [
+    Map<String, dynamic>? args,
+  ]) async {
     try {
-      final r = args == null
+      return args == null
           ? await ch.invokeMethod(method)
           : await ch.invokeMethod(method, args);
-      AppLogger.instance.debug(_tag, '$channel.$method ok', '$r');
-      return r;
-    } on PlatformException catch (e) {
-      AppLogger.instance.error(_tag, '$channel.$method failed',
-          'code=${e.code} message=${e.message} details=${e.details}');
-      rethrow;
     } catch (e) {
-      AppLogger.instance.error(_tag, '$channel.$method failed',
-          '${e.runtimeType}: $e');
+      AppLogger.instance.debug(_tag, '${ch.name}.$method failed', '$e');
       rethrow;
     }
   }

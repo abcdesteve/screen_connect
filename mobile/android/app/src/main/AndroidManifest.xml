@@ -1,23 +1,29 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
-    <!-- WebSocket over USB RNDIS / WiFi -->
+    <!-- Control & Streaming (RDP / Moonlight / WebSocket over USB adb reverse or WiFi) -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
-    <!-- Share mode: virtual cursor overlay + gesture injection -->
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <!-- Share mode ONLY: virtual cursor, floating PC windows, background service -->
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.BIND_ACCESSIBILITY_SERVICE"
         tools:ignore="ProtectedPermissions" />
 
     <application
         android:label="ScreenConnect"
         android:name="com.screenconnect.client.MyApp"
-        android:icon="@mipmap/ic_launcher">
+        android:icon="@mipmap/ic_launcher"
+        android:usesCleartextTraffic="true">
         <activity
             android:name=".MainActivity"
             android:exported="true"
             android:launchMode="singleTop"
             android:taskAffinity=""
             android:theme="@style/LaunchTheme"
+            android:screenOrientation="fullUser"
             android:configChanges="orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|locale|layoutDirection|fontScale|screenLayout|density|uiMode"
             android:hardwareAccelerated="true"
             android:windowSoftInputMode="adjustResize">
@@ -33,7 +39,13 @@
             android:name="flutterEmbedding"
             android:value="2" />
 
-        <!-- Share mode: accessibility gestures -->
+        <!-- Share mode: foreground service keeping background overlays & rotation alive -->
+        <service
+            android:name=".ScreenConnectService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
+
+        <!-- Share mode: accessibility gestures + input focus detection -->
         <service
             android:name=".MyAccessibilityService"
             android:exported="false"

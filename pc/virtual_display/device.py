@@ -384,10 +384,10 @@ def set_mode(index: int, width: int, height: int, hz: int | None = None,
     position-only changes are far more reliable.
 
     x/y are virtual-desktop coordinates. None keeps the current position.
-    device_name (e.g. the real \\.\DISPLAYn from EnumDisplayDevices) takes
+    device_name (e.g. the real \\\\.\\DISPLAYn from EnumDisplayDevices) takes
     precedence over the index-derived path: the adapter index does not
     always match the OS device name (VDD shows up as an unexpected
-    \\.\DISPLAYn)."""
+    \\\\.\\DISPLAYn)."""
     dev = device_name or _device_path(index)
     dm = DEVMODEW()
     dm.dmSize = ctypes.sizeof(dm)
@@ -485,4 +485,67 @@ def set_mode(index: int, width: int, height: int, hz: int | None = None,
         else:
             log.warning("position change skipped: cannot re-read mode of %s",
                         dev)
+    return True
+
+
+def rotate_display(device_name: str, orientation: int,
+                   x: int | None = None, y: int | None = None) -> bool:
+    """Rotate an attached display IN-PLACE via ChangeDisplaySettingsExW.
+
+    orientation: 0=DMDO_DEFAULT (0°), 1=DMDO_90 (90°),
+                 2=DMDO_180 (180°), 3=DMDO_270 (270°).
+    Windows requires swapping dmPelsWidth and dmPelsHeight whenever toggling
+    between landscape (0/2) and portrait (1/3) orientations.
+    """
+    orientation = orientation % 4
+    dm = DEVMODEW()
+    dm.dmSize = ctypes.sizeof(dm)
+    if not user32.EnumDisplaySettingsExW(device_name, ENUM_CURRENT_SETTINGS,
+                                         ctypes.byref(dm), 0):
+        log.warning("rotate_display: cannot read current mode of %s", device_name)
+        return False
+
+    cur_orient = dm.dmDisplayOrientation % 4
+    cur_portrait = cur_orient in (1, 3)
+    want_portrait = orientation in (1, 3)
+
+    target_w = dm.dmPelsWidth
+    target_h = dm.dmPelsHeight
+    if cur_portrait != want_portrait:
+        target_w, target_h = target_h, target_w
+
+    dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYORIENTATION
+    dm.dmPelsWidth = target_w
+    dm.dmPelsHeight = target_h
+    dm.dmDisplayOrientation = orientation
+
+    res = user32.ChangeDisplaySettingsExW(device_name, ctypes.byref(dm), None,
+                                          CDS_UPDATEREGISTRY, None)
+    if res != 0:
+        res = user32.ChangeDisplaySettingsExW(device_name, ctypes.byref(dm), None,
+                                              0, None)
+    if res != 0:
+        user32.ChangeDisplaySettingsExW(device_name, ctypes.byref(dm), None,
+                                        CDS_UPDATEREGISTRY | CDS_NORESET, None)
+        res = user32.ChangeDisplaySettingsExW(None, None, None, 0, None)
+
+    if res != 0:
+        log.error("rotate_display(%s -> orient=%d %dx%d) failed: %d",
+                  device_name, orientation, target_w, target_h, res)
+        return False
+
+    log.info("Display %s rotated -> orient=%d (%dx%d)",
+             device_name, orientation, target_w, target_h)
+
+    # Re-anchor position beside primary monitor if requested
+    if x is not None and y is not None:
+        dm2 = DEVMODEW()
+        dm2.dmSize = ctypes.sizeof(dm2)
+        if user32.EnumDisplaySettingsExW(device_name, ENUM_CURRENT_SETTINGS,
+                                         ctypes.byref(dm2), 0):
+            dm2.dmFields = DM_POSITION
+            dm2.dmPosition[0] = x
+            dm2.dmPosition[1] = y
+            user32.ChangeDisplaySettingsExW(device_name, ctypes.byref(dm2),
+                                            None, CDS_UPDATEREGISTRY, None)
     return True

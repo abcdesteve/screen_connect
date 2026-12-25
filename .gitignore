@@ -1,9 +1,41 @@
-.vscode
-*log*
-.dart_tool
-*build/
-*.gradle
-/.github
-.venv
+# IDE / Editor
+.vscode/
+.idea/
+*.iml
+
+# Logs (do NOT use *log* which ignores logging_util.py / app_logger.dart / log_screen.dart!)
+*.log
+logs/
+pc/logs/
+mobile/analyze_*.txt
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+
+# Flutter / Dart / Android build outputs
+.dart_tool/
+.flutter-plugins
+.flutter-plugins-dependencies
+build/
+mobile/build/
+mobile/android/.gradle/
+mobile/android/.idea/
+mobile/android/local.properties
+mobile/android/app/build/
+mobile/android/app/.cxx/
+
+# Rust / Native build outputs
+target/
 *cache*
 *.lock
+pc/settings.json
+mobile/android/app/src/main/rust/sc_rdp_client/.cargo/config.toml
+
+# Downloaded runtime tool binaries (auto-fetched on setup)
+tools/sunshine/
+tools/apollo/
+tools/freerdp/
