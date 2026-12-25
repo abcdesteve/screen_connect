@@ -83,6 +83,7 @@ object StreamEngineManager : FlutterPlugin, MethodChannel.MethodCallHandler {
                 val codec = call.argument<String>("codec") ?: "hevc"
 
                 activeProtocol = protocol
+                PenStylusPlugin.setStreamSize(w, h)
                 val texId = if (protocol == "moonlight") {
                     val httpPort = call.argument<Int>("httpPort") ?: 47989
                     val httpsPort = call.argument<Int>("httpsPort") ?: 47984
@@ -104,6 +105,7 @@ object StreamEngineManager : FlutterPlugin, MethodChannel.MethodCallHandler {
             "resize" -> {
                 val w = call.argument<Int>("w") ?: 1920
                 val h = call.argument<Int>("h") ?: 1080
+                PenStylusPlugin.setStreamSize(w, h)
                 rdpEngine?.resize(w, h)
                 result.success(true)
             }
@@ -117,6 +119,7 @@ object StreamEngineManager : FlutterPlugin, MethodChannel.MethodCallHandler {
 
     fun stopAll() {
         activeProtocol = ""
+        PenStylusPlugin.setStreamSize(0, 0)
         rdpEngine?.stop()
         rdpEngine = null
         moonlightEngine?.stop()

@@ -81,6 +81,7 @@ class Session extends ChangeNotifier with WidgetsBindingObserver {
   String deviceName = '';
   String mode = ConnectMode.closed;
   int? textureId;
+  bool streamReady = false;
   String? lastError;
   String? streamError;
   String streamStage = '';
@@ -137,6 +138,7 @@ class Session extends ChangeNotifier with WidgetsBindingObserver {
       switch (type) {
         case 'connected':
           streamError = null;
+          streamReady = true;
           streamStage = '已连接';
           videoW = (ev['w'] as num?)?.toInt() ?? videoW;
           videoH = (ev['h'] as num?)?.toInt() ?? videoH;
@@ -146,6 +148,7 @@ class Session extends ChangeNotifier with WidgetsBindingObserver {
           streamStage = ev['stage']?.toString() ?? '';
           notifyListeners();
         case 'stats':
+          streamReady = true;
           liveFps = (ev['fps'] as num?)?.toInt() ?? liveFps;
           final nw = (ev['w'] as num?)?.toInt();
           final nh = (ev['h'] as num?)?.toInt();
@@ -389,6 +392,7 @@ class Session extends ChangeNotifier with WidgetsBindingObserver {
     videoH = h;
     _activeStreamSpec = spec;
     streamError = null;
+    streamReady = false;
 
     if (sameSession && proto == 'rdp') {
       AppLogger.instance.info(_tag, 'RDP resize in-place', '${w}x$h');
@@ -425,6 +429,7 @@ class Session extends ChangeNotifier with WidgetsBindingObserver {
   Future<void> _stopNativeStream() async {
     _activeStreamSpec = null;
     textureId = null;
+    streamReady = false;
     videoW = null;
     videoH = null;
     streamError = null;

@@ -220,6 +220,8 @@ class MainWindow(FluentWindow):
         except Exception as exc:
             log.error("enter mode %s failed: %s", mode.value, exc)
             InfoBar.error("模式切换失败", str(exc), duration=5000, parent=self)
+            if self._connected:
+                self.host.send_json({"t": "error", "msg": f"模式切换失败: {exc}"})
             # Clean fallback to CLOSED
             self._stop_stream_hosts()
             self._leave_extend()

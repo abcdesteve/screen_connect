@@ -58,33 +58,38 @@ class _VideoScreenState extends State<VideoScreen> {
                 final w = session.videoW;
                 final h = session.videoH;
                 final id = session.textureId;
-                if (id == null || w == null || h == null) {
-                  return Center(
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        const CircularProgressIndicator(color: Colors.white),
-                        const SizedBox(height: 16),
-                        Text(
-                          session.streamStage.isNotEmpty
-                              ? session.streamStage
-                              : '正在初始化 ${session.protocol.toUpperCase()} 串流…',
-                          style: const TextStyle(color: Colors.white70),
+                final ready = id != null && w != null && h != null;
+                return Stack(
+                  fit: StackFit.expand,
+                  children: [
+                    if (ready)
+                      Center(
+                        child: FittedBox(
+                          fit: BoxFit.contain,
+                          child: SizedBox(
+                            width: w.toDouble(),
+                            height: h.toDouble(),
+                            child: Texture(textureId: id),
+                          ),
                         ),
-                      ],
-                    ),
-                  );
-                }
-                // Aspect-fit (`BoxFit.contain`): never stretches on any orientation!
-                return Center(
-                  child: FittedBox(
-                    fit: BoxFit.contain,
-                    child: SizedBox(
-                      width: w.toDouble(),
-                      height: h.toDouble(),
-                      child: Texture(textureId: id),
-                    ),
-                  ),
+                      ),
+                    if (!ready || !session.streamReady)
+                      Center(
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            const CircularProgressIndicator(color: Colors.white),
+                            const SizedBox(height: 16),
+                            Text(
+                              session.streamStage.isNotEmpty
+                                  ? session.streamStage
+                                  : '正在连接 ${session.protocol.toUpperCase()} 串流…',
+                              style: const TextStyle(color: Colors.white70),
+                            ),
+                          ],
+                        ),
+                      ),
+                  ],
                 );
               },
             ),

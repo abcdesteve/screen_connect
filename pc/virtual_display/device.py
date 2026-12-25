@@ -131,7 +131,7 @@ def list_displays() -> list[DisplayInfo]:
             break
         devices.append(dd)
         i += 1
-        if i > 32:
+        if i > 256:
             break
 
     result: list[DisplayInfo] = []
@@ -164,12 +164,17 @@ def list_displays() -> list[DisplayInfo]:
 
 
 def find_vdd_display() -> DisplayInfo | None:
-    """Return the display whose device id carries the VDD monitor id
-    ('PSCCDD0'), i.e. the virtual display just added via the IOCTL layer;
-    None if it is not yet visible to the OS."""
+    """Return the first attached Parsec VDD virtual display visible to the OS."""
+    attached = attached_vdd_displays()
+    if attached:
+        return attached[0]
     from . import vdd
     for d in list_displays():
-        if vdd.VDD_DISPLAY_ID in d.device_id.upper():
+        if not d.attached:
+            continue
+        if (vdd.VDD_DISPLAY_ID in d.device_id.upper()
+                or "PARSEC" in d.name.upper()
+                or "PARSEC\\VDA" in d.device_id.upper()):
             return d
     return None
 
@@ -187,50 +192,48 @@ def find_vdd_display_by_driver_index(
 
 
 def attached_vdd_displays() -> list[DisplayInfo]:
-    """List VDD-attached display devices.
-
-    Two-level lookup like ParsecVDisplay's Display.GetAllDisplays:
-    adapter-level enumeration cannot see monitor-level DeviceIDs, so ask
-    per device: EnumDisplayDevicesW(device, 0, ..., EDD_GET_DEVICE_INTERFACE_NAME)
-    returns \\?\\DISPLAY#PSCCDD0#...&UID####{...} for a virtual display
-    attached to it. Also catches leftover monitors whose driver-side slot
-    was already unplugged (crash residue) as long as Windows still has
-    them attached to the desktop."""
+    """List VDD-attached display devices (handles >32 adapters and both
+    monitor-level PSCCDD0 DeviceIDs and adapter-level Parsec VDA names)."""
     from . import vdd
     out = []
     for d in list_displays():
         if not d.attached:
-            continue  # phantom adapter: monitor interface survives the
-                      # unplug but it is no longer on the desktop
+            continue
+        is_parsec_adapter = (
+            "PARSEC" in d.name.upper()
+            or "PARSEC\\VDA" in d.device_id.upper()
+            or vdd.VDD_DISPLAY_ID in d.device_id.upper()
+        )
         dd = DISPLAY_DEVICEW()
         dd.cb = ctypes.sizeof(dd)
         if user32.EnumDisplayDevicesW(d.device, 0, ctypes.byref(dd),
                                       EDD_GET_DEVICE_INTERFACE_NAME):
-            if vdd.VDD_DISPLAY_ID in dd.DeviceID.upper():
-                # keep the monitor-level interface path on the display
-                # (DISPLAY#PSCCDD0#...&UID257#{...}): it carries the
-                # UID needed to derive the IOCTL remove index
-                d.device_id = dd.DeviceID
+            if vdd.VDD_DISPLAY_ID in dd.DeviceID.upper() or is_parsec_adapter:
+                if dd.DeviceID:
+                    d.device_id = dd.DeviceID
                 out.append(d)
-        else:
-            log.debug("EnumDisplayDevices(%s) failed", d.device)
+        elif is_parsec_adapter:
+            out.append(d)
     return out
 
 
 def parse_vdd_monitor_uid(device_id: str) -> int:
     """Driver index of a VDD monitor from its device id.
 
-    ParsecVDisplay: DisplayIndex = Address - 0x100 where Address is the
-    UID parsed out of the device interface path
-    (\\?\\DISPLAY#PSCCDD0#...&UID257#{...} -> 257 -> index 1)."""
-    uid = 0
+    ParsecVDisplay: DisplayIndex = Address - 0x100 when Address >= 0x100
+    (UID256 -> 0, UID257 -> 1), or Address directly if < 0x100."""
     i = device_id.upper().find("UID")
-    if i >= 0:
-        j = i + 3
-        while j < len(device_id) and device_id[j].isdigit():
-            uid = uid * 10 + int(device_id[j])
-            j += 1
-    return uid - 0x100 if uid else -1
+    if i < 0:
+        return -1
+    j = i + 3
+    digits = ""
+    while j < len(device_id) and device_id[j].isdigit():
+        digits += device_id[j]
+        j += 1
+    if not digits:
+        return -1
+    uid = int(digits)
+    return uid - 0x100 if uid >= 0x100 else uid
 
 
 def list_vdd_monitors() -> list[str]:

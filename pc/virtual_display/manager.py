@@ -74,25 +74,32 @@ class VirtualDisplaySession:
                                         name="vdd-keepalive")
         self._thread.start()
 
+        before_vdd = {d.device for d in device.attached_vdd_displays()}
+
         index = vdd.add_display()
         if index < 0:
             raise RuntimeError("VDD add_display failed (driver error?)")
         self.driver_index = index
 
         dev = None
-        for delay in (0.6, 2.0):
-            time.sleep(delay)
-            dev = device.find_vdd_display()
-            if dev is not None:
-                break
-        if dev is None:
-            deadline = time.monotonic() + 4.0
-            while dev is None and time.monotonic() < deadline:
-                time.sleep(0.25)
-                for cand in device.attached_vdd_displays():
-                    if device.parse_vdd_monitor_uid(cand.device_id) == index:
+        deadline = time.monotonic() + 7.0
+        while dev is None and time.monotonic() < deadline:
+            time.sleep(0.25)
+            attached = device.attached_vdd_displays()
+            # 1. Exact driver UID match
+            for cand in attached:
+                if device.parse_vdd_monitor_uid(cand.device_id) == index:
+                    dev = cand
+                    break
+            # 2. Newly attached Parsec VDD display not present before add_display()
+            if dev is None:
+                for cand in attached:
+                    if cand.device not in before_vdd:
                         dev = cand
                         break
+            # 3. Any attached VDD display if none existed beforehand
+            if dev is None and not before_vdd and attached:
+                dev = attached[0]
         if dev is None:
             vdd.remove_display(index)
             raise RuntimeError("virtual display added but not visible to the OS")
