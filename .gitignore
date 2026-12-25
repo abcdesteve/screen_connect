@@ -1,8 +1,9 @@
 .vscode
 *log*
 .dart_tool
-*build*
-.github
+*build/
+*.gradle
+/.github
 .venv
 *cache*
 *.lock
