@@ -1,5 +1,7 @@
+mod egfx_client;
 mod jni_callback;
 mod log;
+mod media_codec;
 mod native_window;
 mod session;
 mod tls;

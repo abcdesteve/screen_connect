@@ -131,6 +131,36 @@ class ScreenConnectInjector(context: Context) {
         service.dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, handler)
     }
 
+    fun scrollAt(nx: Double, ny: Double, dx: Double, dy: Double) {
+        val service = svc() ?: return
+        val (w, h) = screenSize()
+        val cx = (nx.toFloat().coerceIn(0f, 1f) * w)
+        val cy = (ny.toFloat().coerceIn(0f, 1f) * h)
+        val distY = (h * 0.16f) * dy.toFloat().coerceIn(-3f, 3f)
+        val distX = (w * 0.16f) * dx.toFloat().coerceIn(-3f, 3f)
+        val x0 = (cx - distX * 0.5f).coerceIn(20f, w - 20f)
+        val y0 = (cy - distY * 0.5f).coerceIn(20f, h - 20f)
+        val x1 = (cx + distX * 0.5f).coerceIn(20f, w - 20f)
+        val y1 = (cy + distY * 0.5f).coerceIn(20f, h - 20f)
+        val path = Path().apply {
+            moveTo(x0, y0)
+            lineTo(x1, y1)
+        }
+        val stroke = GestureDescription.StrokeDescription(path, 0, 120)
+        service.dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, handler)
+    }
+
+    fun navAction(action: String): Boolean {
+        val service = svc() ?: return false
+        val code = when (action) {
+            "back" -> AccessibilityService.GLOBAL_ACTION_BACK
+            "home" -> AccessibilityService.GLOBAL_ACTION_HOME
+            "recents" -> AccessibilityService.GLOBAL_ACTION_RECENTS
+            else -> return false
+        }
+        return service.performGlobalAction(code)
+    }
+
     fun commitText(text: String) = ScreenConnectImeService.commitPending(text)
     fun sendSpecialKey(name: String) = ScreenConnectImeService.sendSpecialKey(name)
     fun imeAction(action: Int) = ScreenConnectImeService.performAction(action)

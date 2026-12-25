@@ -69,7 +69,7 @@ class SettingsPage(QWidget):
         self.protocol_combo.addItem("Moonlight 协议（Sunshine / Apollo · 高帧率低延迟）", userData=StreamProtocol.MOONLIGHT.value)
         pl.addWidget(self.protocol_combo)
 
-        pl.addWidget(BodyLabel("视频编码格式", proto_card))
+        pl.addWidget(BodyLabel("视频编码格式（Moonlight 支持 HEVC/H.264/AV1；RDP 自动使用 EGFX H.264 硬件编码）", proto_card))
         self.codec_combo = ComboBox(proto_card)
         self.codec_combo.addItem("HEVC (H.265 · 推荐)", userData="hevc")
         self.codec_combo.addItem("H.264 (AVC · 最佳兼容)", userData="h264")
@@ -179,6 +179,13 @@ class SettingsPage(QWidget):
         self.ime_combo.addItem("Windows 端输入法（PC 主屏显示可见输入条）", userData=ImeMode.WINDOWS.value)
         sl.addWidget(self.ime_combo)
 
+        sl.addWidget(BodyLabel("手机镜像投屏方式", misc_card))
+        self.pm_source_combo = ComboBox(misc_card)
+        self.pm_source_combo.addItem("自动（有 ADB 用 scrcpy，无线自动用原生选应用投屏）", userData="auto")
+        self.pm_source_combo.addItem("scrcpy（ADB 整屏投屏 · 免弹窗低延迟）", userData="scrcpy")
+        self.pm_source_combo.addItem("安卓原生投屏（Android 14+ 支持选择单个应用 / 无线免 ADB）", userData="android_cast")
+        sl.addWidget(self.pm_source_combo)
+
         pm_row = QHBoxLayout()
         pm_row.addWidget(BodyLabel("手机镜像码率 (Mbps):", misc_card))
         self.pm_bitrate_spin = SpinBox(misc_card)
@@ -241,6 +248,7 @@ class SettingsPage(QWidget):
         self.rdp_user_edit.setText(s.rdp_username)
         self.rdp_pass_edit.setText(s.rdp_password)
         self._select_combo_data(self.ime_combo, s.ime_mode)
+        self._select_combo_data(self.pm_source_combo, s.phone_mirror_source)
         self.pm_bitrate_spin.setValue(s.phone_mirror_bitrate_mbps)
         self.pm_top_switch.setChecked(s.phone_mirror_always_on_top)
         self.extend_w_spin.setValue(s.extend_w)
@@ -259,6 +267,7 @@ class SettingsPage(QWidget):
         s.rdp_username = self.rdp_user_edit.text().strip() or "screenconnect"
         s.rdp_password = self.rdp_pass_edit.text() or "screenconnect"
         s.ime_mode = self.ime_combo.currentData() or ImeMode.ANDROID.value
+        s.phone_mirror_source = self.pm_source_combo.currentData() or "auto"
         s.phone_mirror_bitrate_mbps = self.pm_bitrate_spin.value()
         s.phone_mirror_always_on_top = self.pm_top_switch.isChecked()
         s.extend_w = self.extend_w_spin.value()

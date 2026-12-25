@@ -149,7 +149,10 @@ class RdpHostManager:
                 "--y", str(y),
                 "--width", str(w),
                 "--height", str(h),
-                "--fps", str(max(10, min(60, self._settings.fps))),
+                "--fps", str(max(10, min(120, self._settings.fps))),
+                "--bitrate-kbps", str(max(1000, min(80000, self._settings.bitrate_kbps))),
+                "--scale", f"{max(0.25, min(1.0, self._settings.scale)):.2f}",
+                "--codec", self._settings.codec or "h264",
                 "--username", self._settings.rdp_username or "screenconnect",
                 "--password", self._settings.rdp_password or "screenconnect",
             ]

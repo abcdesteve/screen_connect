@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import struct
 
 from PySide6.QtCore import QObject, Signal
 import websockets
@@ -18,6 +19,8 @@ from websockets.asyncio.server import serve
 from models import Mode
 
 log = logging.getLogger("screenconnect.host")
+
+MAGIC_PHONE_FRAME = 0x53535031  # "SSP1" little-endian (Android native MediaProjection H.264)
 
 
 class WsServer(QObject):
@@ -35,6 +38,9 @@ class WsServer(QObject):
     share_win_input = Signal(dict)         # touch/click on floating Windows app overlay
     stream_params_updated = Signal(dict)   # settings changed on Android
     moonlight_pin_reported = Signal(dict)  # {pin, name}
+    phone_frame_received = Signal(int, int, int, bytes)  # (flags, w, h, annex_b_bytes)
+    phone_cast_state = Signal(dict)        # {state, w, h, msg, ...}
+    phone_cast_requested = Signal(str)     # "scrcpy" | "android_cast"
 
     def __init__(self, port: int = 8765) -> None:
         super().__init__()
@@ -55,7 +61,7 @@ class WsServer(QObject):
         try:
             async for msg in ws:
                 if isinstance(msg, bytes):
-                    log.debug("binary from tablet (%d bytes)", len(msg))
+                    self._handle_binary(msg)
                 else:
                     self._handle_json(json.loads(msg))
         except websockets.ConnectionClosed:
@@ -64,6 +70,15 @@ class WsServer(QObject):
             if self._ws is ws:
                 self._ws = None
             self.tablet_disconnected.emit("closed")
+
+    def _handle_binary(self, data: bytes) -> None:
+        if len(data) < 20:
+            return
+        magic, flags, w, h, payload_len = struct.unpack_from("<IIIII", data, 0)
+        if magic == MAGIC_PHONE_FRAME and 20 + payload_len <= len(data):
+            self.phone_frame_received.emit(flags, w, h, data[20:20 + payload_len])
+        else:
+            log.debug("binary from tablet (%d bytes, magic=0x%08x)", len(data), magic)
 
     def _handle_json(self, data: dict) -> None:
         t = data.get("t")
@@ -123,6 +138,12 @@ class WsServer(QObject):
             self.stream_params_updated.emit(data)
         elif t == "moonlight_pin":
             self.moonlight_pin_reported.emit(data)
+        elif t == "phone_cast_state":
+            self.phone_cast_state.emit(data)
+        elif t == "phone_cast_request":
+            src = str(data.get("source", "")).strip()
+            if src in ("scrcpy", "android_cast", "auto"):
+                self.phone_cast_requested.emit(src)
         elif t == "pong":
             pass
         else:

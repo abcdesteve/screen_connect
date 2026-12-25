@@ -25,9 +25,12 @@ class InputBridge {
   static const _serviceChannel = MethodChannel('screenconnect/service');
   static const _injectChannel = MethodChannel('screenconnect/inject');
   static const _imeChannel = MethodChannel('screenconnect/ime');
+  static const _phoneCastChannel = MethodChannel('screenconnect/phone_cast');
+  static const _phoneCastFrames = EventChannel('screenconnect/phone_cast_frames');
 
   static StreamSubscription<String>? _penSub;
   static StreamSubscription<dynamic>? _streamSub;
+  static StreamSubscription<dynamic>? _phoneCastSub;
 
   // ---- Stylus / Touch Stream ----
   static Stream<String> get penStream =>
@@ -217,6 +220,53 @@ class InputBridge {
 
   static Future<void> scroll(int dy) =>
       _invoke(_injectChannel, 'scroll', {'dy': dy});
+
+  static Future<void> scrollAt(double x, double y, double dx, double dy) =>
+      _invoke(_injectChannel, 'scrollAt', {'x': x, 'y': y, 'dx': dx, 'dy': dy});
+
+  static Future<void> navAction(String action) =>
+      _invoke(_injectChannel, 'nav', {'action': action});
+
+  // ---- Native Android Phone Cast (MediaProjection: Single-App / Full-Screen) ----
+  static void bindPhoneCastFrames(void Function(Uint8List pkt) onFrame) {
+    _phoneCastSub?.cancel();
+    _phoneCastSub = _phoneCastFrames.receiveBroadcastStream().listen(
+      (dynamic raw) {
+        if (raw is Uint8List) {
+          onFrame(raw);
+        }
+      },
+      onError: (Object e) {
+        AppLogger.instance.error(_tag, 'phoneCastFrames error', '$e');
+      },
+    );
+  }
+
+  static void bindPhoneCastState(void Function(Map<String, dynamic> ev) onState) {
+    _phoneCastChannel.setMethodCallHandler((MethodCall call) async {
+      if (call.method == 'state' && call.arguments is Map) {
+        onState(Map<String, dynamic>.from(call.arguments as Map));
+      }
+    });
+  }
+
+  static Future<void> startPhoneCast({
+    int bitrateMbps = 8,
+    int maxFps = 60,
+    int maxSize = 1920,
+  }) async {
+    await _invoke(_phoneCastChannel, 'start', {
+      'bitrateMbps': bitrateMbps,
+      'maxFps': maxFps,
+      'maxSize': maxSize,
+    });
+  }
+
+  static Future<void> stopPhoneCast() async {
+    try {
+      await _phoneCastChannel.invokeMethod('stop');
+    } catch (_) {}
+  }
 
   static Future<Map<String, bool>> checkPermissions() async {
     final r = await _invoke(_injectChannel, 'checkPermissions');

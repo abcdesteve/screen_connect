@@ -79,6 +79,7 @@ class MainWindow(FluentWindow):
             always_on_top=self.settings.phone_mirror_always_on_top
         )
         self._phone_win.closed_by_user.connect(self._on_phone_window_closed)
+        self._phone_win.source_switch_requested.connect(self._on_phone_source_switch)
 
         self._connected = False
         self._host_started = False
@@ -137,6 +138,9 @@ class MainWindow(FluentWindow):
         self.host.share_win_input.connect(self.share.on_share_window_input)
         self.host.stream_params_updated.connect(self._on_tablet_stream_params)
         self.host.moonlight_pin_reported.connect(self._on_tablet_moonlight_pin)
+        self.host.phone_frame_received.connect(self._phone_win.feed_android_cast_frame)
+        self.host.phone_cast_state.connect(self._phone_win.on_android_cast_state)
+        self.host.phone_cast_requested.connect(self._on_phone_source_switch)
 
         # Periodic USB/ADB poll
         self._usb_timer = QTimer(self)
@@ -191,6 +195,8 @@ class MainWindow(FluentWindow):
 
         # 1. Tear down previous mode cleanly
         if prev == Mode.PHONE_MIRROR:
+            if self._connected and self._phone_win.active_source == "android_cast":
+                self.host.send_json({"t": "phone_cast", "action": "stop"})
             self._phone_win.stop_mirror()
             self._phone_win.hide()
         if prev in (Mode.PC_MIRROR, Mode.EXTEND):
@@ -248,21 +254,54 @@ class MainWindow(FluentWindow):
             cfg["h"] = stream_info.get("h")
         self.host.send_json(cfg)
 
-    # ---- Phone Mirror (scrcpy) ----------------------------------------------
-    def _enter_phone_mirror(self) -> None:
-        if not self._usb_serial:
-            # One synchronous refresh attempt
+    # ---- Phone Mirror (scrcpy + Android native MediaProjection) -------------
+    def _enter_phone_mirror(self, force_source: str | None = None) -> None:
+        source = force_source or self.settings.phone_mirror_source or "auto"
+        if source != "android_cast" and not self._usb_serial:
             serials = list_devices()
             if serials:
                 self._usb_serial = serials[0]
+
+        if source == "android_cast" or (source == "auto" and not self._usb_serial):
+            if not self._connected:
+                raise RuntimeError("安卓原生投屏（选择应用投屏）需要先连接手机端 App")
+            self._phone_win.start_android_cast(self.host.send_json)
+            self.host.send_json({
+                "t": "phone_cast",
+                "action": "start",
+                "bitrateMbps": self.settings.phone_mirror_bitrate_mbps,
+                "maxFps": self.settings.phone_mirror_max_fps,
+                "maxSize": self.settings.phone_mirror_max_size,
+            })
+            return
+
         if not self._usb_serial:
-            raise RuntimeError("手机镜像模式需要已授权的 ADB 设备（USB 或无线 ADB）")
+            raise RuntimeError(
+                "scrcpy 模式需要已授权的 ADB 设备（USB 或无线 ADB）；"
+                "或将手机镜像源切换为「选择应用 / 安卓原生投屏」以无线免 ADB 使用。"
+            )
+        if self._connected:
+            self.host.send_json({"t": "phone_cast", "action": "stop"})
         self._phone_win.start_mirror(
             serial=self._usb_serial,
             bitrate_mbps=self.settings.phone_mirror_bitrate_mbps,
             max_fps=self.settings.phone_mirror_max_fps,
             max_size=self.settings.phone_mirror_max_size,
         )
+
+    def _on_phone_source_switch(self, source: str) -> None:
+        if source not in ("scrcpy", "android_cast", "auto"):
+            return
+        self.settings.phone_mirror_source = source
+        self.settings.save()
+        self.settings_page.load_from_settings(self.settings)
+        if self._connected:
+            self.host.send_json({"t": "stream_params", **self.settings.to_wire_params()})
+        if self._mode == Mode.PHONE_MIRROR:
+            try:
+                self._enter_phone_mirror(force_source=source)
+            except Exception as exc:
+                InfoBar.error("切换投屏方式失败", str(exc), duration=4500, parent=self)
 
     def _on_phone_window_closed(self) -> None:
         if self._mode == Mode.PHONE_MIRROR:
@@ -688,7 +727,11 @@ class MainWindow(FluentWindow):
         self.stats_page.set_stream(
             width=self._vdd_rect[2] if self._mode == Mode.EXTEND else self._tablet_w,
             height=self._vdd_rect[3] if self._mode == Mode.EXTEND else self._tablet_h,
-            encoder=f"{self.settings.protocol.upper()} ({self.settings.codec.upper()})",
+            encoder=(
+                "RDP (EGFX H.264)"
+                if self.settings.protocol == StreamProtocol.RDP.value
+                else f"MOONLIGHT ({self.settings.codec.upper()})"
+            ),
             bitrate_kbps=self.settings.bitrate_kbps,
             fps=self.settings.fps,
             frames=0,

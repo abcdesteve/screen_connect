@@ -39,7 +39,8 @@ class Settings:
     moonlight_password: str = "screenconnect123"
     moonlight_app_name: str = "Desktop"
 
-    # ---- Phone Mirror (scrcpy) settings ----
+    # ---- Phone Mirror (scrcpy + Android native MediaProjection) settings ----
+    phone_mirror_source: str = "auto"             # "auto" | "scrcpy" | "android_cast"
     phone_mirror_bitrate_mbps: int = 8
     phone_mirror_max_fps: int = 60
     phone_mirror_max_size: int = 1920
@@ -71,6 +72,7 @@ class Settings:
             "moonlightHttpPort": self.moonlight_http_port,
             "moonlightHttpsPort": self.moonlight_https_port,
             "imeMode": self.ime_mode,
+            "phoneMirrorSource": self.phone_mirror_source,
         }
 
     def apply_wire_params(self, data: dict) -> bool:
@@ -84,6 +86,7 @@ class Settings:
             "scale": ("scale", float),
             "imeMode": ("ime_mode", str),
             "rdpBackend": ("rdp_backend", str),
+            "phoneMirrorSource": ("phone_mirror_source", str),
         }
         for wire_key, (attr, cast) in mapping.items():
             if wire_key in data and data[wire_key] is not None:

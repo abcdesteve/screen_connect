@@ -34,11 +34,20 @@ impl Win32InputHandler {
 
     fn map_to_virtual_desktop(&self, x: u16, y: u16) -> (i32, i32) {
         let rect = self.current_rect();
-        let clamped_x = i32::from(x).min(i32::from(rect.width).saturating_sub(1));
-        let clamped_y = i32::from(y).min(i32::from(rect.height).saturating_sub(1));
+        let out_w = i64::from(rect.width).max(1);
+        let out_h = i64::from(rect.height).max(1);
+        let src_w = i64::from(rect.src_width).max(1);
+        let src_h = i64::from(rect.src_height).max(1);
 
-        let gx = rect.x + clamped_x;
-        let gy = rect.y + clamped_y;
+        let clamped_x = i64::from(x).min(out_w.saturating_sub(1));
+        let clamped_y = i64::from(y).min(out_h.saturating_sub(1));
+
+        // Scale RDP output coordinates back to physical monitor coordinates when --scale < 1.0
+        let scaled_x = ((clamped_x * src_w) / out_w) as i32;
+        let scaled_y = ((clamped_y * src_h) / out_h) as i32;
+
+        let gx = rect.x + scaled_x;
+        let gy = rect.y + scaled_y;
 
         let vx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
         let vy = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };

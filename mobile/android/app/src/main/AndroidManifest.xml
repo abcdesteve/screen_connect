@@ -8,6 +8,7 @@
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.BIND_ACCESSIBILITY_SERVICE"
         tools:ignore="ProtectedPermissions" />
@@ -44,6 +45,12 @@
             android:name=".ScreenConnectService"
             android:exported="false"
             android:foregroundServiceType="dataSync" />
+
+        <!-- Phone Mirror native cast (Android 14+ single-app / full-screen MediaProjection) -->
+        <service
+            android:name=".PhoneCastService"
+            android:exported="false"
+            android:foregroundServiceType="mediaProjection" />
 
         <!-- Share mode: accessibility gestures + input focus detection -->
         <service

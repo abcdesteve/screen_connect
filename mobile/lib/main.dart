@@ -94,6 +94,8 @@ class Session extends ChangeNotifier with WidgetsBindingObserver {
   int bitrateKbps = 12000;
   double scale = 1.0;
   String imeMode = 'android';
+  String phoneMirrorSource = 'auto'; // 'auto' | 'scrcpy' | 'android_cast'
+  bool phoneCastRunning = false;
   int rdpPort = 3390;
   int moonlightHttpPort = 47989;
   int moonlightHttpsPort = 47984;
@@ -207,6 +209,26 @@ class Session extends ChangeNotifier with WidgetsBindingObserver {
       }
     });
 
+    // 6b. Native Android Phone Cast frames & state (MediaProjection single-app / full-screen)
+    InputBridge.bindPhoneCastFrames((Uint8List pkt) {
+      if (connected && mode == ConnectMode.phoneMirror) {
+        ws.sendBinary(pkt);
+      }
+    });
+    InputBridge.bindPhoneCastState((Map<String, dynamic> ev) {
+      final st = ev['state']?.toString() ?? '';
+      if (st == 'started') {
+        phoneCastRunning = true;
+      } else if (st == 'stopped' || st == 'denied' || st == 'error') {
+        phoneCastRunning = false;
+      }
+      AppLogger.instance.info(_tag, 'phoneCast state', '$ev');
+      if (connected) {
+        ws.sendJson({'t': 'phone_cast_state', ...ev});
+      }
+      notifyListeners();
+    });
+
     // 7. WebSocket JSON messages from PC
     ws.jsonStream.listen(
       (raw) => _handleJson(jsonDecode(raw) as Map<String, dynamic>),
@@ -305,8 +327,45 @@ class Session extends ChangeNotifier with WidgetsBindingObserver {
           );
         }
 
+      case 'vdrag':
+        InputBridge.drag(
+          (data['x0'] as num?)?.toDouble() ?? 0.0,
+          (data['y0'] as num?)?.toDouble() ?? 0.0,
+          (data['x1'] as num?)?.toDouble() ?? 0.0,
+          (data['y1'] as num?)?.toDouble() ?? 0.0,
+        );
+
       case 'vwheel':
-        InputBridge.scroll((data['dy'] as num?)?.toInt() ?? 0);
+        if (data.containsKey('x') && data.containsKey('y')) {
+          InputBridge.scrollAt(
+            (data['x'] as num?)?.toDouble() ?? 0.5,
+            (data['y'] as num?)?.toDouble() ?? 0.5,
+            (data['dx'] as num?)?.toDouble() ?? 0.0,
+            (data['dy'] as num?)?.toDouble() ?? 0.0,
+          );
+        } else {
+          InputBridge.scroll((data['dy'] as num?)?.toInt() ?? 0);
+        }
+
+      case 'vnav':
+        final action = data['action']?.toString() ?? '';
+        if (action.isNotEmpty) {
+          InputBridge.navAction(action);
+        }
+
+      case 'phone_cast':
+        final action = data['action']?.toString() ?? '';
+        if (action == 'start') {
+          await InputBridge.startPhoneCast(
+            bitrateMbps: (data['bitrateMbps'] as num?)?.toInt() ?? 8,
+            maxFps: (data['maxFps'] as num?)?.toInt() ?? 60,
+            maxSize: (data['maxSize'] as num?)?.toInt() ?? 1920,
+          );
+        } else if (action == 'stop') {
+          phoneCastRunning = false;
+          await InputBridge.stopPhoneCast();
+          notifyListeners();
+        }
 
       case 'vkey':
         final text = data['text']?.toString() ?? '';
@@ -349,6 +408,9 @@ class Session extends ChangeNotifier with WidgetsBindingObserver {
     if (data['bitrateKbps'] is num) bitrateKbps = (data['bitrateKbps'] as num).toInt();
     if (data['scale'] is num) scale = (data['scale'] as num).toDouble();
     if (data['imeMode'] is String) imeMode = data['imeMode'] as String;
+    if (data['phoneMirrorSource'] is String) {
+      phoneMirrorSource = data['phoneMirrorSource'] as String;
+    }
     if (data['rdpPort'] is num) rdpPort = (data['rdpPort'] as num).toInt();
     if (data['moonlightHttpPort'] is num) {
       moonlightHttpPort = (data['moonlightHttpPort'] as num).toInt();
@@ -359,6 +421,10 @@ class Session extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   Future<void> _onModeTransition(String prev, String next) async {
+    if (prev == ConnectMode.phoneMirror && next != ConnectMode.phoneMirror) {
+      phoneCastRunning = false;
+      await InputBridge.stopPhoneCast();
+    }
     if (prev == ConnectMode.share && next != ConnectMode.share) {
       await InputBridge.hideCursor();
       await InputBridge.clearShareWindows();
@@ -439,6 +505,8 @@ class Session extends ChangeNotifier with WidgetsBindingObserver {
 
   Future<void> _cleanupLocalMode() async {
     _stopClipboardPoll();
+    phoneCastRunning = false;
+    await InputBridge.stopPhoneCast();
     await _stopNativeStream();
     await InputBridge.hideCursor();
     await InputBridge.clearShareWindows();
@@ -459,6 +527,7 @@ class Session extends ChangeNotifier with WidgetsBindingObserver {
     int? newBitrateKbps,
     double? newScale,
     String? newImeMode,
+    String? newPhoneMirrorSource,
   }) async {
     if (newProtocol != null) protocol = newProtocol;
     if (newCodec != null) codec = newCodec;
@@ -466,6 +535,7 @@ class Session extends ChangeNotifier with WidgetsBindingObserver {
     if (newBitrateKbps != null) bitrateKbps = newBitrateKbps;
     if (newScale != null) scale = newScale;
     if (newImeMode != null) imeMode = newImeMode;
+    if (newPhoneMirrorSource != null) phoneMirrorSource = newPhoneMirrorSource;
     notifyListeners();
     if (connected) {
       await ws.sendJson({
@@ -476,7 +546,18 @@ class Session extends ChangeNotifier with WidgetsBindingObserver {
         'bitrateKbps': bitrateKbps,
         'scale': scale,
         'imeMode': imeMode,
+        'phoneMirrorSource': phoneMirrorSource,
       });
+    }
+  }
+
+  Future<void> triggerNativeAppCast() async {
+    if (!connected) return;
+    await pushStreamParams(newPhoneMirrorSource: 'android_cast');
+    if (mode != ConnectMode.phoneMirror) {
+      await requestMode(ConnectMode.phoneMirror);
+    } else {
+      await ws.sendJson({'t': 'phone_cast_request', 'source': 'android_cast'});
     }
   }
 

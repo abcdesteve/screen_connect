@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ironrdp_connector::connection_activation::ConnectionActivationState;
@@ -25,6 +26,7 @@ use ironrdp_tokio::{FramedWrite as _, NetworkClient, TokioFramed};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot};
 
+use crate::egfx_client::{AndroidEgfxClient, SharedSurface};
 use crate::jni_callback::JniCallback;
 use crate::log;
 use crate::native_window::NativeWindow;
@@ -63,13 +65,9 @@ impl NetworkClient for NoopNetworkClient {
 }
 
 fn build_connector_config(params: &SessionParams) -> Config {
-    let codecs = client_codecs_capabilities(&[
-        "remotefx:on",
-        "nscodec:on",
-        "qoi:on",
-        "qoiz:on",
-    ])
-    .unwrap_or_default();
+    // Enable all compiled-in fast fallback codecs (QOI + RemoteFX, Zstd QOIZ excluded);
+    // primary video path is MS-RDPEGFX AVC420 hardware H.264.
+    let codecs = client_codecs_capabilities(&[]).unwrap_or_default();
 
     #[allow(deprecated)]
     Config {
@@ -128,7 +126,7 @@ fn build_connector_config(params: &SessionParams) -> Config {
         enable_server_pointer: true,
         pointer_software_rendering: true,
         multitransport_flags: None,
-        support_dyn_vc_gfx_protocol: false,
+        support_dyn_vc_gfx_protocol: true,
         rdp_version: gcc::RdpVersion::V5_PLUS,
     }
 }
@@ -180,12 +178,16 @@ fn build_key_event(scancode: i32, down: bool) -> FastPathInputEvent {
 /// Entrypoint run inside the dedicated Tokio runtime for one RDP session.
 pub async fn run_session(
     params: SessionParams,
-    mut window: NativeWindow,
+    window: NativeWindow,
     callback: JniCallback,
     mut cmd_rx: mpsc::UnboundedReceiver<SessionCommand>,
     mut shutdown_rx: oneshot::Receiver<()>,
 ) {
-    let result = run_session_inner(&params, &mut window, &callback, &mut cmd_rx, &mut shutdown_rx).await;
+    let callback = Arc::new(callback);
+    let surface = SharedSurface::new(window, params.width, params.height);
+    let result =
+        run_session_inner(&params, &surface, &callback, &mut cmd_rx, &mut shutdown_rx).await;
+    surface.shutdown_hw_decoder();
 
     match result {
         Ok(reason) => {
@@ -202,8 +204,8 @@ pub async fn run_session(
 
 async fn run_session_inner(
     params: &SessionParams,
-    window: &mut NativeWindow,
-    callback: &JniCallback,
+    surface: &Arc<SharedSurface>,
+    callback: &Arc<JniCallback>,
     cmd_rx: &mut mpsc::UnboundedReceiver<SessionCommand>,
     shutdown_rx: &mut oneshot::Receiver<()>,
 ) -> Result<String, String> {
@@ -235,8 +237,15 @@ async fn run_session_inner(
 
     // 2. X.224 Connection Initiation (`connect_begin`)
     let config = build_connector_config(params);
+    let egfx_client = AndroidEgfxClient::new(
+        Arc::clone(surface),
+        Arc::clone(callback),
+        params.width,
+        params.height,
+    );
     let drdynvc = DrdynvcClient::new()
-        .with_dynamic_channel(DisplayControlClient::new(|_caps| Ok(Vec::new())));
+        .with_dynamic_channel(DisplayControlClient::new(|_caps| Ok(Vec::new())))
+        .with_dynamic_channel(egfx_client);
     let mut connector = ClientConnector::new(config, local_addr).with_static_channel(drdynvc);
     let mut framed = TokioFramed::new(tcp_stream);
 
@@ -308,7 +317,7 @@ async fn run_session_inner(
     .build();
     active_stage.set_window_support_level(conn_result.window_support_level);
 
-    if let Err(rc) = window.set_buffers_geometry(i32::from(cur_width), i32::from(cur_height)) {
+    if let Err(rc) = surface.set_buffers_geometry(i32::from(cur_width), i32::from(cur_height)) {
         log::warn(format!("Initial set_buffers_geometry failed: {rc}"));
     }
 
@@ -363,7 +372,7 @@ async fn run_session_inner(
                                     }
                                 }
                                 if needs_blit {
-                                    let _ = window.blit_rgba(image.data(), image.width(), image.height());
+                                    let _ = surface.blit_rgba_if_software(image.data(), image.width(), image.height());
                                 }
                             }
                             Err(e) => {
@@ -478,7 +487,7 @@ async fn run_session_inner(
                                             cur_width,
                                             cur_height,
                                         );
-                                        if let Err(rc) = window.set_buffers_geometry(
+                                        if let Err(rc) = surface.set_buffers_geometry(
                                             i32::from(cur_width),
                                             i32::from(cur_height),
                                         ) {
@@ -525,31 +534,35 @@ async fn run_session_inner(
                 if let Some((reset_w, reset_h)) = active_stage.take_graphics_output_reset() {
                     cur_width = reset_w;
                     cur_height = reset_h;
-                    let _ = window.set_buffers_geometry(i32::from(cur_width), i32::from(cur_height));
+                    let _ = surface.set_buffers_geometry(i32::from(cur_width), i32::from(cur_height));
                     last_reported_dims = (cur_width, cur_height);
                     callback.on_connected(i32::from(cur_width), i32::from(cur_height));
                 }
 
-                if needs_blit {
+                if needs_blit && !surface.is_egfx_active() {
                     let img_w = image.width();
                     let img_h = image.height();
-                    if let Err(rc) = window.blit_rgba(image.data(), img_w, img_h) {
-                        log::warn(format!("ANativeWindow blit failed: {rc}"));
-                    } else {
-                        frames_in_window = frames_in_window.saturating_add(1);
-                        let elapsed = window_start.elapsed();
-                        let dims_changed = (img_w, img_h) != last_reported_dims;
-                        if !sent_first_stats || dims_changed || elapsed >= Duration::from_millis(500) {
-                            if elapsed >= Duration::from_millis(500) {
-                                let secs = elapsed.as_secs_f64().max(0.001);
-                                last_fps = ((f64::from(frames_in_window) / secs).round() as i32).max(1);
-                                frames_in_window = 0;
-                                window_start = Instant::now();
-                            }
-                            sent_first_stats = true;
-                            last_reported_dims = (img_w, img_h);
-                            callback.on_frame_rendered(i32::from(img_w), i32::from(img_h), last_fps);
+                    match surface.blit_rgba_if_software(image.data(), img_w, img_h) {
+                        Err(rc) => {
+                            log::warn(format!("ANativeWindow blit failed: {rc}"));
                         }
+                        Ok(true) => {
+                            frames_in_window = frames_in_window.saturating_add(1);
+                            let elapsed = window_start.elapsed();
+                            let dims_changed = (img_w, img_h) != last_reported_dims;
+                            if !sent_first_stats || dims_changed || elapsed >= Duration::from_millis(500) {
+                                if elapsed >= Duration::from_millis(500) {
+                                    let secs = elapsed.as_secs_f64().max(0.001);
+                                    last_fps = ((f64::from(frames_in_window) / secs).round() as i32).max(1);
+                                    frames_in_window = 0;
+                                    window_start = Instant::now();
+                                }
+                                sent_first_stats = true;
+                                last_reported_dims = (img_w, img_h);
+                                callback.on_frame_rendered(i32::from(img_w), i32::from(img_h), last_fps);
+                            }
+                        }
+                        Ok(false) => {}
                     }
                 }
             }

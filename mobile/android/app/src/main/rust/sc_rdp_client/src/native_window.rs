@@ -81,6 +81,10 @@ impl NativeWindow {
         }
     }
 
+    pub fn as_ptr(&self) -> *mut ANativeWindow {
+        self.ptr.as_ptr()
+    }
+
     pub fn set_buffers_geometry(&mut self, width: i32, height: i32) -> Result<(), i32> {
         let w = width.max(1);
         let h = height.max(1);

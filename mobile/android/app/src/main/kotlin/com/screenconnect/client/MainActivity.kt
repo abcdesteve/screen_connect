@@ -1,11 +1,15 @@
 package com.screenconnect.client
 
+import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.media.projection.MediaProjectionConfig
+import android.media.projection.MediaProjectionManager
 import android.net.ConnectivityManager
 import android.net.LinkProperties
 import android.net.Network
 import android.net.Uri
+import android.os.Build
 import android.provider.Settings
 import android.util.Log
 import io.flutter.embedding.android.FlutterActivity
@@ -26,10 +30,20 @@ import io.flutter.plugin.common.MethodChannel
 class MainActivity : FlutterActivity() {
 
     private var penSink: EventChannel.EventSink? = null
+    private var phoneCastFrameSink: EventChannel.EventSink? = null
+    private var phoneCastChannel: MethodChannel? = null
     private var orientationChannel: MethodChannel? = null
     private var shareOverlayChannel: MethodChannel? = null
     private var clipboardChannel: MethodChannel? = null
     private var focusChannel: MethodChannel? = null
+
+    private var pendingCastBitrateMbps: Int = 8
+    private var pendingCastMaxFps: Int = 60
+    private var pendingCastMaxSize: Int = 1920
+
+    companion object {
+        private const val REQ_MEDIA_PROJECTION = 4091
+    }
 
     override fun configureFlutterEngine(engine: FlutterEngine) {
         super.configureFlutterEngine(engine)
@@ -114,6 +128,58 @@ class MainActivity : FlutterActivity() {
             }
         }
 
+        // Native Android MediaProjection phone cast (supports Android 14+ single-app screen sharing!)
+        EventChannel(messenger, "screenconnect/phone_cast_frames")
+            .setStreamHandler(object : EventChannel.StreamHandler {
+                override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
+                    phoneCastFrameSink = events
+                }
+                override fun onCancel(arguments: Any?) {
+                    phoneCastFrameSink = null
+                }
+            })
+        PhoneCastService.frameListener = { pkt ->
+            runOnUiThread {
+                runCatching { phoneCastFrameSink?.success(pkt) }
+            }
+        }
+        phoneCastChannel = MethodChannel(messenger, "screenconnect/phone_cast").apply {
+            setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "start" -> {
+                        pendingCastBitrateMbps = call.argument<Int>("bitrateMbps") ?: 8
+                        pendingCastMaxFps = call.argument<Int>("maxFps") ?: 60
+                        pendingCastMaxSize = call.argument<Int>("maxSize") ?: 1920
+                        val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                        val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                            // Android 14+: explicitly show user choice ("共享单个应用" vs "共享整个屏幕")
+                            mpm.createScreenCaptureIntent(
+                                MediaProjectionConfig.createConfigForUserChoice()
+                            )
+                        } else {
+                            mpm.createScreenCaptureIntent()
+                        }
+                        @Suppress("DEPRECATION")
+                        startActivityForResult(intent, REQ_MEDIA_PROJECTION)
+                        result.success(true)
+                    }
+                    "stop" -> {
+                        PhoneCastService.stop(this@MainActivity)
+                        result.success(true)
+                    }
+                    "isRunning" -> {
+                        result.success(PhoneCastService.isRunning)
+                    }
+                    else -> result.notImplemented()
+                }
+            }
+        }
+        PhoneCastService.stateListener = { ev ->
+            runOnUiThread {
+                runCatching { phoneCastChannel?.invokeMethod("state", ev) }
+            }
+        }
+
         // Foreground service control (only used in Share Mode)
         MethodChannel(messenger, "screenconnect/service").setMethodCallHandler { call, result ->
             when (call.method) {
@@ -186,6 +252,21 @@ class MainActivity : FlutterActivity() {
                         ScreenConnectInjector.get(this).scroll(call.argument<Int>("dy") ?: 0)
                         result.success(true)
                     }
+                    "scrollAt" -> {
+                        ScreenConnectInjector.get(this).scrollAt(
+                            call.argument<Double>("x") ?: 0.5,
+                            call.argument<Double>("y") ?: 0.5,
+                            call.argument<Double>("dx") ?: 0.0,
+                            call.argument<Double>("dy") ?: 0.0,
+                        )
+                        result.success(true)
+                    }
+                    "nav" -> {
+                        val ok = ScreenConnectInjector.get(this).navAction(
+                            call.argument<String>("action") ?: ""
+                        )
+                        result.success(ok)
+                    }
                     "checkPermissions" -> result.success(checkSharePermissions())
                     "openAccessibility" -> {
                         startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
@@ -251,6 +332,32 @@ class MainActivity : FlutterActivity() {
             contentResolver, Settings.Secure.DEFAULT_INPUT_METHOD
         )?.contains("com.screenconnect.client") == true),
     )
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQ_MEDIA_PROJECTION) {
+            if (resultCode == Activity.RESULT_OK && data != null) {
+                PhoneCastService.start(
+                    this,
+                    resultCode,
+                    data,
+                    pendingCastBitrateMbps,
+                    pendingCastMaxFps,
+                    pendingCastMaxSize,
+                )
+            } else {
+                Log.i("SC", "User cancelled MediaProjection screen/app cast prompt")
+                runOnUiThread {
+                    runCatching {
+                        phoneCastChannel?.invokeMethod(
+                            "state",
+                            mapOf("state" to "denied", "msg" to "用户取消了投屏授权"),
+                        )
+                    }
+                }
+            }
+        }
+    }
 
     override fun dispatchTouchEvent(ev: android.view.MotionEvent): Boolean {
         PenStylusPlugin.onMotionEvent(ev, penSink)

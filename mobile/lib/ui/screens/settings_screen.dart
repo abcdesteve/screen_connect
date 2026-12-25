@@ -164,6 +164,40 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   ),
                 ),
               ),
+              const SizedBox(height: 16),
+              Card(
+                elevation: 0,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(12),
+                  side: BorderSide(color: Theme.of(context).colorScheme.outlineVariant),
+                ),
+                child: Padding(
+                  padding: const EdgeInsets.all(16),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text('手机镜像投屏方式',
+                          style: Theme.of(context).textTheme.titleMedium),
+                      const SizedBox(height: 6),
+                      Text(
+                        '同时兼容 scrcpy（ADB 整屏免弹窗）与安卓原生投屏（Android 14+ 支持选择单个应用 / 无线免 ADB）',
+                        style: Theme.of(context).textTheme.bodySmall,
+                      ),
+                      const SizedBox(height: 10),
+                      SegmentedButton<String>(
+                        segments: const [
+                          ButtonSegment(value: 'auto', label: Text('自动')),
+                          ButtonSegment(value: 'scrcpy', label: Text('scrcpy')),
+                          ButtonSegment(value: 'android_cast', label: Text('选应用/原生')),
+                        ],
+                        selected: {session.phoneMirrorSource},
+                        onSelectionChanged: (s) =>
+                            session.pushStreamParams(newPhoneMirrorSource: s.first),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
             ],
           );
         },

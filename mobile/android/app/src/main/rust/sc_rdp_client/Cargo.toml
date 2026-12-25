@@ -2,7 +2,7 @@
 name = "sc_rdp_client"
 version = "0.1.0"
 edition = "2024"
-description = "Android JNI native IronRDP client library for ScreenConnect"
+description = "Android JNI native IronRDP client library for ScreenConnect (with MS-RDPEGFX hardware H.264)"
 
 [lib]
 name = "sc_rdp_client"
@@ -14,9 +14,10 @@ ironrdp-connector = "0.14.0"
 ironrdp-core = "0.3.1"
 ironrdp-displaycontrol = "0.12.0"
 ironrdp-dvc = "0.11.0"
+ironrdp-egfx = "0.6.0"
 ironrdp-graphics = "0.12.0"
-ironrdp-pdu = { version = "0.12.0", features = ["std", "qoi", "qoiz"] }
-ironrdp-session = { version = "0.15.0", features = ["qoi", "qoiz-zrip"] }
+ironrdp-pdu = { version = "0.12.0", features = ["std", "qoi"] }
+ironrdp-session = { version = "0.15.0", features = ["qoi"] }
 ironrdp-tokio = "0.14.0"
 jni = "0.21"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "io-util", "macros"] }

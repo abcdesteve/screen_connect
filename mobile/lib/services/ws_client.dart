@@ -122,6 +122,13 @@ class WsClient {
     }
   }
 
+  void sendBinary(Uint8List data) {
+    final s = _socket;
+    if (s != null && s.readyState == WebSocket.open) {
+      s.add(data);
+    }
+  }
+
   Future<void> disconnect() async {
     final s = _socket;
     _socket = null;

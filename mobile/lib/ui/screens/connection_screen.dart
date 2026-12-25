@@ -229,6 +229,29 @@ class _ModeCard extends StatelessWidget {
                     : null,
               ),
             ),
+            if (session.connected && current == ConnectMode.phoneMirror) ...[
+              const SizedBox(height: 12),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  FilledButton.tonalIcon(
+                    onPressed: () => session.triggerNativeAppCast(),
+                    icon: const Icon(Icons.apps, size: 18),
+                    label: Text(session.phoneCastRunning ? '重新选择投屏应用' : '选择应用 / 原生投屏'),
+                  ),
+                  OutlinedButton.icon(
+                    onPressed: () async {
+                      await session.pushStreamParams(newPhoneMirrorSource: 'scrcpy');
+                      await session.ws.sendJson({'t': 'phone_cast_request', 'source': 'scrcpy'});
+                    },
+                    icon: const Icon(Icons.usb, size: 18),
+                    label: const Text('切到 scrcpy'),
+                  ),
+                ],
+              ),
+            ],
           ],
         ),
       ),
