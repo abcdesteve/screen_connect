@@ -238,7 +238,7 @@ class ScrcpyHost:
                 f"max_fps={self._max_fps}",
                 f"max_size={self._max_size}",
                 "send_device_meta=true",
-                "send_codec_meta=true",
+                "send_stream_meta=true",
                 "send_frame_meta=true",
             ]
             log.info("Starting scrcpy-server v%s on %s", ver, self._serial)
@@ -258,29 +258,49 @@ class ScrcpyHost:
             self._video_sock = self._connect_with_retry(self._local_port, expect_dummy=True)
             self._ctrl_sock = self._connect_with_retry(self._local_port, expect_dummy=False)
 
-            # Read device metadata (64 bytes name) + codec metadata (12 bytes: codec_id, w, h)
+            # scrcpy v5+ stream opening:
+            #   - 64 bytes device name (UTF-8, NUL-padded)
+            #   - 4 bytes codec_id (writeVideoHeader: 'h264' / 'h265' / 'av1')
+            # Dimensions arrive in 12-byte PACKET_FLAG_SESSION packets (bit 63 set).
             name_raw = self._recv_exact(self._video_sock, 64)
             self.device_name = name_raw.split(b"\x00", 1)[0].decode("utf-8", errors="replace")
-            codec_id, w, h = struct.unpack(">III", self._recv_exact(self._video_sock, 12))
-            self.video_w, self.video_h = max(1, w), max(1, h)
-            log.info("scrcpy connected: device=%r codec=0x%08x %dx%d",
-                     self.device_name, codec_id, self.video_w, self.video_h)
-            if self._on_meta:
-                self._on_meta(self.device_name, self.video_w, self.video_h)
-
+            (codec_id,) = struct.unpack(">I", self._recv_exact(self._video_sock, 4))
             codec_name = "hevc" if codec_id == 0x68323635 else "h264"
+            log.info("scrcpy connected: device=%r codec=%s (0x%08x)",
+                     self.device_name, codec_name, codec_id)
+
             ctx = av.CodecContext.create(codec_name, "r")
             ctx.thread_type = "SLICE"
 
+            PACKET_FLAG_SESSION = 1 << 63
+            PACKET_FLAG_CONFIG = 1 << 62
+
             config_buf = b""
             while not self._stop.is_set():
-                # Frame meta header: 8-byte PTS/flags + 4-byte packet size
+                # Every scrcpy v5+ video message begins with a 12-byte header:
+                #  - Session Meta (bit 63 set): >III (flags, width, height), 0 payload bytes
+                #  - Frame/Config (bit 63 clear): >QI (pts_flags, pkt_size), pkt_size payload bytes
                 hdr = self._recv_exact(self._video_sock, 12)
-                pts_flags, pkt_size = struct.unpack(">QI", hdr)
+                pts_flags, word2 = struct.unpack(">QI", hdr)
+                if pts_flags & PACKET_FLAG_SESSION:
+                    flags32, w, h = struct.unpack(">III", hdr)
+                    self.video_w = max(1, min(8192, int(w)))
+                    self.video_h = max(1, min(8192, int(h)))
+                    log.info("scrcpy session meta: %dx%d (reset=%s)",
+                             self.video_w, self.video_h, bool(flags32 & 1))
+                    if flags32 & 1:
+                        config_buf = b""
+                        ctx = av.CodecContext.create(codec_name, "r")
+                        ctx.thread_type = "SLICE"
+                    if self._on_meta:
+                        self._on_meta(self.device_name, self.video_w, self.video_h)
+                    continue
+
+                pkt_size = word2
                 if pkt_size == 0 or pkt_size > 16 * 1024 * 1024:
                     continue
                 payload = self._recv_exact(self._video_sock, pkt_size)
-                is_config = bool(pts_flags & (1 << 63))
+                is_config = bool(pts_flags & PACKET_FLAG_CONFIG)
                 if is_config:
                     config_buf = payload
                     continue

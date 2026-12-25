@@ -13,10 +13,6 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
-    buildFeatures {
-        prefab = true
-    }
-
     defaultConfig {
         applicationId = "com.screenconnect.client"
         minSdk = 26          // Android 8+ (target Android 12+ / HarmonyOS 4.2+)
@@ -31,6 +27,7 @@ android {
         externalNativeBuild {
             cmake {
                 arguments += listOf("-DANDROID_STL=c++_shared")
+                abiFilters += listOf("arm64-v8a")
             }
         }
     }
@@ -41,16 +38,18 @@ android {
         }
     }
 
+    packaging {
+        jniLibs {
+            // Keep .so uncompressed & 16 KB zip-aligned for Android 15/16+ devices
+            useLegacyPackaging = false
+        }
+    }
+
     buildTypes {
         release {
             signingConfig = signingConfigs.getByName("debug")
         }
     }
-}
-
-dependencies {
-    // Official Google NDK Prefab OpenSSL 1.1.1+ for moonlight-common-c
-    implementation("com.android.ndk.thirdparty:openssl:1.1.1q-beta-1")
 }
 
 kotlin {
