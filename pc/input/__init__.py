@@ -1,0 +1,1 @@
+"""Input injection package: mouse capture + injection (SendInput, InjectTouchInput)."""

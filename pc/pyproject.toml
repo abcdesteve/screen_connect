@@ -1,0 +1,23 @@
+[project]
+name = "screenconnect-pc"
+version = "0.1.0"
+description = "ScreenConnect Windows host - Android tablet as secondary display (share/mirror/extend) + pen forwarding"
+requires-python = ">=3.10"
+dependencies = [
+    "PySide6-Fluent-Widgets>=1.7",
+    "av>=14.0",
+    "keyboard>=0.13.5",
+    "mouse>=0.7.1",
+    "numpy>=1.26",
+    "websockets>=14.0",
+    "windows-capture>=2.0.1",
+]
+
+# virtual_display/ is a pure-ctypes wrapper around the Parsec VDD driver
+# (tools/vdd_install.ps1 installs the driver one-time). No new deps needed;
+# comtypes is only required by the optional mode.py preset writer (admin).
+[project.optional-dependencies]
+vdd = ["comtypes>=1.2"]
+
+[project.scripts]
+screenconnect = "main:main"
