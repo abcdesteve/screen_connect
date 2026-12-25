@@ -145,6 +145,7 @@ class _PhoneCanvas(QWidget):
         self._press_norm: tuple[float, float] | None = None
         self._scrcpy: ScrcpyHost | None = None
         self._ws_sender: Callable[[dict], None] | None = None
+        self._on_input: Callable[[str], None] | None = None
         self._placeholder = "正在连接安卓手机画面…"
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setMouseTracking(True)
@@ -156,6 +157,9 @@ class _PhoneCanvas(QWidget):
 
     def set_ws_sender(self, sender: Callable[[dict], None] | None) -> None:
         self._ws_sender = sender
+
+    def set_input_callback(self, cb: Callable[[str], None] | None) -> None:
+        self._on_input = cb
 
     def set_placeholder(self, text: str) -> None:
         self._placeholder = text
@@ -215,6 +219,8 @@ class _PhoneCanvas(QWidget):
             return
         self._pressed = True
         self._press_norm = norm
+        if self._on_input:
+            self._on_input("mouse")
         if self._scrcpy is not None:
             self._scrcpy.send_touch(ACTION_DOWN, norm[0], norm[1], buttons=1)
 
@@ -223,6 +229,8 @@ class _PhoneCanvas(QWidget):
             return
         norm = self._to_norm(ev.position())
         if norm is not None and self._scrcpy is not None:
+            if self._on_input:
+                self._on_input("mouse")
             self._scrcpy.send_touch(ACTION_MOVE, norm[0], norm[1], buttons=1)
 
     def mouseReleaseEvent(self, ev: QMouseEvent) -> None:
@@ -252,12 +260,16 @@ class _PhoneCanvas(QWidget):
             return
         dy = ev.angleDelta().y() / 120.0
         dx = ev.angleDelta().x() / 120.0
+        if self._on_input:
+            self._on_input("mouse")
         if self._scrcpy is not None:
             self._scrcpy.send_scroll(norm[0], norm[1], dx, dy)
         elif self._ws_sender is not None:
             self._ws_sender({"t": "vwheel", "x": norm[0], "y": norm[1], "dx": dx, "dy": dy})
 
     def keyPressEvent(self, ev: QKeyEvent) -> None:
+        if self._on_input:
+            self._on_input("keyboard")
         if self._scrcpy is not None:
             ak = _QT_TO_AKEYCODE.get(ev.key())
             if ak is not None:
@@ -286,6 +298,7 @@ class PhoneMirrorWindow(QWidget):
     _error_ready = Signal(str)
     closed_by_user = Signal()
     source_switch_requested = Signal(str)  # "scrcpy" | "android_cast"
+    input_activity = Signal(str)           # "mouse" | "keyboard"
 
     def __init__(self, always_on_top: bool = True, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -353,6 +366,7 @@ class PhoneMirrorWindow(QWidget):
 
         # ---- center video canvas ----
         self._canvas = _PhoneCanvas(self)
+        self._canvas.set_input_callback(self.input_activity.emit)
         root.addWidget(self._canvas, 1)
 
         # ---- bottom permanent Android 3-button navigation bar ----

@@ -14,15 +14,18 @@ class ConnectionScreen extends StatefulWidget {
   State<ConnectionScreen> createState() => _ConnectionScreenState();
 }
 
-class _ConnectionScreenState extends State<ConnectionScreen> {
+class _ConnectionScreenState extends State<ConnectionScreen>
+    with WidgetsBindingObserver {
   final _ipController = TextEditingController(text: 'ws://192.168.42.129:8765');
   final _usbStatus = ValueNotifier<String>('未搜索');
   final _permState = <String, bool?>{};
   bool _checking = false;
+  bool _a11yDialogShown = false;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     SystemChrome.setPreferredOrientations(const [
       DeviceOrientation.portraitUp,
       DeviceOrientation.portraitDown,
@@ -31,6 +34,16 @@ class _ConnectionScreenState extends State<ConnectionScreen> {
     ]);
     _usbConnect();
     session.addListener(_onSessionChanged);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _checkStartupAccessibility();
+    });
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      _checkPermissions(promptIfMissing: false);
+    }
   }
 
   void _onSessionChanged() {
@@ -43,6 +56,7 @@ class _ConnectionScreenState extends State<ConnectionScreen> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     session.removeListener(_onSessionChanged);
     _ipController.dispose();
     _usbStatus.dispose();
@@ -80,7 +94,11 @@ class _ConnectionScreenState extends State<ConnectionScreen> {
     }
   }
 
-  Future<void> _checkPermissions() async {
+  Future<void> _checkStartupAccessibility() async {
+    await _checkPermissions(promptIfMissing: true);
+  }
+
+  Future<void> _checkPermissions({bool promptIfMissing = false}) async {
     setState(() => _checking = true);
     try {
       final r = await InputBridge.checkPermissions();
@@ -91,7 +109,39 @@ class _ConnectionScreenState extends State<ConnectionScreen> {
       _permState['accessibility'] =
           _permState['overlay'] = _permState['imeEnabled'] = false;
     }
-    if (mounted) setState(() => _checking = false);
+    if (!mounted) return;
+    setState(() => _checking = false);
+
+    if (promptIfMissing &&
+        !_a11yDialogShown &&
+        _permState['accessibility'] != true) {
+      _a11yDialogShown = true;
+      await showDialog<void>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          icon: const Icon(Icons.accessibility_new, size: 32),
+          title: const Text('未开启无障碍服务'),
+          content: const Text(
+            '检测到尚未开启 ScreenConnect 的无障碍服务。\n\n'
+            '共享模式的鼠标流转/点击、输入框焦点检测以及安卓原生投屏反控均依赖无障碍权限，'
+            '是否立即前往系统设置开启？',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(),
+              child: const Text('暂不开启'),
+            ),
+            FilledButton(
+              onPressed: () {
+                Navigator.of(ctx).pop();
+                InputBridge.openAccessibility();
+              },
+              child: const Text('前往开启'),
+            ),
+          ],
+        ),
+      );
+    }
   }
 
   @override

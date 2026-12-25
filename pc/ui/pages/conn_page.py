@@ -115,6 +115,47 @@ class ConnPage(QWidget):
         self.hint.setWordWrap(True)
         ml.addWidget(self.hint)
 
+        # Contextual protocol selector right below Mode (adapts to selected mode!)
+        self.proto_box = QWidget(mode_card)
+        pbl = QVBoxLayout(self.proto_box)
+        pbl.setContentsMargins(0, 4, 0, 0)
+        pbl.setSpacing(6)
+
+        self.proto_title_lbl = BodyLabel("串流协议:", self.proto_box)
+        pbl.addWidget(self.proto_title_lbl)
+
+        # PC -> Android protocol selector (shown in pc_mirror & extend)
+        self.pc_proto_seg = SegmentedWidget(self.proto_box)
+        self.pc_proto_seg.addItem("rdp", "RDP (硬件 H.264)", icon=FluentIcon.VIEW)
+        self.pc_proto_seg.addItem("moonlight", "Moonlight (Sunshine)", icon=FluentIcon.SPEED_HIGH)
+        self.pc_proto_seg.setCurrentItem(self._win.settings.protocol)
+        self.pc_proto_seg.currentItemChanged.connect(self._on_home_pc_proto_changed)
+        pbl.addWidget(self.pc_proto_seg)
+
+        # Android -> PC mirror protocol selector (shown in phone_mirror)
+        self.phone_proto_seg = SegmentedWidget(self.proto_box)
+        self.phone_proto_seg.addItem("scrcpy", "scrcpy (ADB 整屏)", icon=FluentIcon.PHONE)
+        self.phone_proto_seg.addItem("android_cast", "安卓标准投屏 (选应用)", icon=FluentIcon.APPLICATION)
+        init_phone_src = (
+            "android_cast"
+            if self._win.settings.phone_mirror_source == "android_cast"
+            else "scrcpy"
+        )
+        self.phone_proto_seg.setCurrentItem(init_phone_src)
+        self.phone_proto_seg.currentItemChanged.connect(self._on_home_phone_proto_changed)
+        pbl.addWidget(self.phone_proto_seg)
+
+        self.share_proto_lbl = BodyLabel(
+            "当前通道：WebSocket 控制 + Parsec 虚拟屏浮窗（支持双端剪贴板与同步旋转）",
+            self.proto_box,
+        )
+        self.share_proto_lbl.setStyleSheet("color: #0078d4;")
+        self.share_proto_lbl.setWordWrap(True)
+        pbl.addWidget(self.share_proto_lbl)
+
+        self.proto_box.setVisible(False)
+        ml.addWidget(self.proto_box)
+
         # PC Mirror display selector (ComboBox, shown in pc_mirror mode)
         self.mon_label = BodyLabel("选择要镜像到安卓的电脑屏幕:", mode_card)
         self.mon_label.setVisible(False)
@@ -224,6 +265,61 @@ class ConnPage(QWidget):
         label = "Moonlight" if protocol == "moonlight" else "RDP"
         text = f"协议: {label}" + (f" ({detail})" if detail else "")
         self.proto_badge.setText(text)
+        self.sync_protocol_controls(protocol, self._win.settings.phone_mirror_source)
+
+    def sync_protocol_controls(self, pc_protocol: str, phone_source: str) -> None:
+        """Keep home protocol switchers in sync with Settings / PhoneMirrorWindow / Android."""
+        self.pc_proto_seg.blockSignals(True)
+        try:
+            self.pc_proto_seg.setCurrentItem(
+                "moonlight" if pc_protocol == "moonlight" else "rdp"
+            )
+        except Exception:
+            pass
+        finally:
+            self.pc_proto_seg.blockSignals(False)
+
+        self.phone_proto_seg.blockSignals(True)
+        try:
+            self.phone_proto_seg.setCurrentItem(
+                "android_cast" if phone_source == "android_cast" else "scrcpy"
+            )
+        except Exception:
+            pass
+        finally:
+            self.phone_proto_seg.blockSignals(False)
+
+    def _update_mode_protocol_visibility(self, mode: Mode) -> None:
+        if mode in (Mode.PC_MIRROR, Mode.EXTEND):
+            self.proto_title_lbl.setText("选择串流协议（电脑 → 安卓）：")
+            self.proto_title_lbl.setVisible(True)
+            self.pc_proto_seg.setVisible(True)
+            self.phone_proto_seg.setVisible(False)
+            self.share_proto_lbl.setVisible(False)
+            self.proto_box.setVisible(True)
+        elif mode == Mode.PHONE_MIRROR:
+            self.proto_title_lbl.setText("选择投屏协议（安卓 → 电脑）：")
+            self.proto_title_lbl.setVisible(True)
+            self.pc_proto_seg.setVisible(False)
+            self.phone_proto_seg.setVisible(True)
+            self.share_proto_lbl.setVisible(False)
+            self.proto_box.setVisible(True)
+        elif mode == Mode.SHARE:
+            self.proto_title_lbl.setVisible(False)
+            self.pc_proto_seg.setVisible(False)
+            self.phone_proto_seg.setVisible(False)
+            self.share_proto_lbl.setVisible(True)
+            self.proto_box.setVisible(True)
+        else:
+            self.proto_box.setVisible(False)
+
+    def _on_home_pc_proto_changed(self, key: str) -> None:
+        if key in ("rdp", "moonlight"):
+            self._win.on_home_pc_protocol_selected(key)
+
+    def _on_home_phone_proto_changed(self, key: str) -> None:
+        if key in ("scrcpy", "android_cast"):
+            self._win.on_home_phone_protocol_selected(key)
 
     def _connect_wireless_adb(self) -> None:
         addr = self.wireless_adb_edit.text().strip()
@@ -304,6 +400,7 @@ class ConnPage(QWidget):
         self.mon_label.setVisible(is_pc_mirror)
         self.mon_combo.setVisible(is_pc_mirror)
         self.mon_refresh_btn.setVisible(is_pc_mirror)
+        self._update_mode_protocol_visibility(mode)
         self.hint.setText(self.MODE_HINTS.get(mode, ""))
         self._win.on_ui_mode_selected(mode)
 
@@ -384,6 +481,7 @@ class ConnPage(QWidget):
             self.mon_label.setVisible(is_pc_mirror)
             self.mon_combo.setVisible(is_pc_mirror)
             self.mon_refresh_btn.setVisible(is_pc_mirror)
+            self._update_mode_protocol_visibility(mode)
             self.hint.setText(self.MODE_HINTS.get(mode, ""))
         except Exception:
             pass

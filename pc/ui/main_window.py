@@ -70,16 +70,20 @@ class MainWindow(FluentWindow):
             on_ime_proxy_toggle=self._relay.ime_proxy_toggle.emit,
             get_adb_serial=lambda: self._usb_serial,
         )
-        self.clipboard = ClipboardSyncManager(self.host.send_json)
+        self.clipboard = ClipboardSyncManager(
+            self.host.send_json,
+            on_event=self._on_clipboard_event,
+        )
         self._ime_proxy = WindowsImeProxyWindow(
-            on_commit_text=self.share.send_committed_text,
-            on_special_key=self.share.send_special_key,
+            on_commit_text=self._on_ime_commit_text,
+            on_special_key=self._on_ime_special_key,
         )
         self._phone_win = PhoneMirrorWindow(
             always_on_top=self.settings.phone_mirror_always_on_top
         )
         self._phone_win.closed_by_user.connect(self._on_phone_window_closed)
         self._phone_win.source_switch_requested.connect(self._on_phone_source_switch)
+        self._phone_win.input_activity.connect(self._on_phone_input_activity)
 
         self._connected = False
         self._host_started = False
@@ -100,7 +104,13 @@ class MainWindow(FluentWindow):
         # Stats bookkeeping
         self._tablet_stats: dict = {}
         self._device_name = "Android"
-        self._input_counts = {"mouse": 0, "keyboard": 0, "touch": 0, "pen": 0}
+        self._input_counts = {
+            "mouse": 0,
+            "keyboard": 0,
+            "touch": 0,
+            "pen": 0,
+            "clipboard": 0,
+        }
         self._input_window = (time.monotonic(), dict(self._input_counts))
         self._tray = None
 
@@ -135,7 +145,7 @@ class MainWindow(FluentWindow):
         self.host.clipboard_reported.connect(self._on_tablet_clipboard)
         self.host.clipboard_acked.connect(self.clipboard.on_remote_ack)
         self.host.focus_reported.connect(self.share.on_android_focus)
-        self.host.share_win_input.connect(self.share.on_share_window_input)
+        self.host.share_win_input.connect(self._on_share_win_input)
         self.host.stream_params_updated.connect(self._on_tablet_stream_params)
         self.host.moonlight_pin_reported.connect(self._on_tablet_moonlight_pin)
         self.host.phone_frame_received.connect(self._phone_win.feed_android_cast_frame)
@@ -295,6 +305,7 @@ class MainWindow(FluentWindow):
         self.settings.phone_mirror_source = source
         self.settings.save()
         self.settings_page.load_from_settings(self.settings)
+        self.conn_page.sync_protocol_controls(self.settings.protocol, source)
         if self._connected:
             self.host.send_json({"t": "stream_params", **self.settings.to_wire_params()})
         if self._mode == Mode.PHONE_MIRROR:
@@ -302,6 +313,19 @@ class MainWindow(FluentWindow):
                 self._enter_phone_mirror(force_source=source)
             except Exception as exc:
                 InfoBar.error("切换投屏方式失败", str(exc), duration=4500, parent=self)
+
+    def on_home_pc_protocol_selected(self, protocol: str) -> None:
+        if protocol not in (StreamProtocol.RDP.value, StreamProtocol.MOONLIGHT.value):
+            return
+        if self.settings.protocol == protocol:
+            return
+        self.settings.protocol = protocol
+        self.settings.save()
+        self.settings_page.load_from_settings(self.settings)
+        self.on_settings_applied()
+
+    def on_home_phone_protocol_selected(self, source: str) -> None:
+        self._on_phone_source_switch(source)
 
     def _on_phone_window_closed(self) -> None:
         if self._mode == Mode.PHONE_MIRROR:
@@ -650,6 +674,7 @@ class MainWindow(FluentWindow):
         return replace(ev, x=ox + ev.x * w, y=oy + ev.y * h)
 
     def _on_tablet_key(self, data: dict) -> None:
+        self._input_counts["keyboard"] += 1
         if self._mode in (Mode.PC_MIRROR, Mode.EXTEND):
             send_key(
                 data.get("name", ""),
@@ -659,8 +684,30 @@ class MainWindow(FluentWindow):
             )
 
     def _on_tablet_wheel(self, data: dict) -> None:
+        self._input_counts["mouse"] += 1
         if self._mode in (Mode.PC_MIRROR, Mode.EXTEND):
             send_mouse_wheel(int(data.get("dy", 0)))
+
+    def _on_clipboard_event(self, _direction: str) -> None:
+        self._input_counts["clipboard"] += 1
+
+    def _on_phone_input_activity(self, kind: str) -> None:
+        if kind in self._input_counts:
+            self._input_counts[kind] += 1
+
+    def _on_share_win_input(self, data: dict) -> None:
+        self._input_counts["mouse"] += 1
+        self.share.on_share_window_input(data)
+
+    def _on_ime_commit_text(self, text: str) -> None:
+        if text:
+            self._input_counts["keyboard"] += 1
+        self.share.send_committed_text(text)
+
+    def _on_ime_special_key(self, name: str) -> None:
+        if name:
+            self._input_counts["keyboard"] += 1
+        self.share.send_special_key(name)
 
     # ---- connection events --------------------------------------------------
     def _on_connected(self, hello: dict) -> None:
@@ -695,6 +742,9 @@ class MainWindow(FluentWindow):
 
     def _on_disconnected(self, reason: str) -> None:
         self._connected = False
+        for k in self._input_counts:
+            self._input_counts[k] = 0
+        self._input_window = (time.monotonic(), dict(self._input_counts))
         self.clipboard.set_enabled(False)
         self._stop_stream_hosts()
         self.share.leave()
@@ -741,6 +791,8 @@ class MainWindow(FluentWindow):
             keyboard=rates.get("keyboard"),
             touch=rates.get("touch"),
             pen=rates.get("pen"),
+            clipboard=rates.get("clipboard"),
+            totals=dict(self._input_counts),
         )
         self.stats_page.set_connected(True)
         self.stats_page.update(self._tablet_stats)
@@ -748,10 +800,12 @@ class MainWindow(FluentWindow):
     # ---- PC input routing ---------------------------------------------------
     def _on_mouse_event(self, name, x, y, delta) -> None:
         if self._mode == Mode.SHARE:
+            self._input_counts["mouse"] += 1
             self.share.on_mouse(name, x, y, delta)
 
     def _on_key_event(self, name: str, text: str, down: bool) -> None:
         if self._mode == Mode.SHARE:
+            self._input_counts["keyboard"] += 1
             self.share.on_key(name, text, down)
 
     def showEvent(self, event) -> None:

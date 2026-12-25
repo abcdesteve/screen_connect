@@ -129,8 +129,9 @@ def read_pc_clipboard() -> str | None:
 class ClipboardSyncManager:
     """Global PC <-> Android clipboard sync with dedup, anti-loop, and catch-up."""
 
-    def __init__(self, send_fn) -> None:
+    def __init__(self, send_fn, on_event=None) -> None:
         self._send = send_fn
+        self._on_event = on_event
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -199,6 +200,11 @@ class ClipboardSyncManager:
             with self._lock:
                 self._seq_num = user32.GetClipboardSequenceNumber()
             self._send({"t": "clipboard_ack", "hash": h, "seq": seq})
+            if self._on_event:
+                try:
+                    self._on_event("android->pc")
+                except Exception:
+                    pass
             log.debug("clipboard Android -> PC applied (%d chars, hash=%s)", len(text), h)
         else:
             log.warning("clipboard Android -> PC write failed")
@@ -255,6 +261,11 @@ class ClipboardSyncManager:
                         "seq": out_seq,
                         "origin": "pc",
                     })
+                    if self._on_event:
+                        try:
+                            self._on_event("pc->android")
+                        except Exception:
+                            pass
                     retry_counter = 0
                     log.debug("clipboard PC -> Android sent (%d chars, hash=%s)", len(text), h)
             elif pending and pending_h:

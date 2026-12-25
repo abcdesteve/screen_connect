@@ -147,22 +147,33 @@ class StatsPage(QWidget):
         cl = QVBoxLayout(card)
         cl.setContentsMargins(16, 16, 16, 16)
         cl.setSpacing(10)
-        cl.addWidget(StrongBodyLabel("输入（回传速率）", card))
+        cl.addWidget(StrongBodyLabel("输入与剪贴板事件统计（速率 / 累计）", card))
 
-        caps = {"mouse": "鼠标事件/s", "keyboard": "键盘事件/s",
-                "touch": "触摸事件/s", "pen": "笔事件/s"}
-        row = QHBoxLayout()
-        row.setSpacing(16)
+        caps = {
+            "mouse": "鼠标事件",
+            "keyboard": "键盘事件",
+            "touch": "触摸事件",
+            "pen": "手写笔事件",
+            "clipboard": "剪贴板同步",
+        }
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(14)
+        grid.setVerticalSpacing(8)
         self._input_cells: dict[str, StrongBodyLabel] = {}
-        for key in ("mouse", "keyboard", "touch", "pen"):
-            col = QVBoxLayout()
-            col.setSpacing(2)
-            col.addWidget(BodyLabel(caps[key], card))
-            value = StrongBodyLabel("--", card)
-            col.addWidget(value, 0, Qt.AlignmentFlag.AlignHCenter)
-            row.addLayout(col)
-            self._input_cells[key] = value
-        cl.addLayout(row)
+        self._input_totals: dict[str, BodyLabel] = {}
+        keys = ("mouse", "keyboard", "touch", "pen", "clipboard")
+        for idx, key in enumerate(keys):
+            r = (idx // 3) * 3
+            c = idx % 3
+            grid.addWidget(BodyLabel(caps[key], card), r, c)
+            val = StrongBodyLabel("--", card)
+            grid.addWidget(val, r + 1, c)
+            tot = BodyLabel("累计 0", card)
+            tot.setStyleSheet(f"color: {_GREY}; font-size: 11px;")
+            grid.addWidget(tot, r + 2, c)
+            self._input_cells[key] = val
+            self._input_totals[key] = tot
+        cl.addLayout(grid)
         layout.addWidget(card)
 
     # -------------------------------------------------------------- uptime
@@ -244,13 +255,29 @@ class StatsPage(QWidget):
         if frames is not None:
             self.frames_value.setText(f"{int(frames):,}")
 
-    def set_input_rates(self, mouse: int | None, keyboard: int | None,
-                        touch: int | None, pen: int | None) -> None:
-        """Events/second per tool; None leaves that cell unchanged."""
-        for key, value in (("mouse", mouse), ("keyboard", keyboard),
-                           ("touch", touch), ("pen", pen)):
+    def set_input_rates(
+        self,
+        mouse: int | None,
+        keyboard: int | None,
+        touch: int | None,
+        pen: int | None,
+        clipboard: int | None = None,
+        totals: dict[str, int] | None = None,
+    ) -> None:
+        """Events/second and optional cumulative totals per channel."""
+        for key, value in (
+            ("mouse", mouse),
+            ("keyboard", keyboard),
+            ("touch", touch),
+            ("pen", pen),
+            ("clipboard", clipboard),
+        ):
             if value is not None:
-                self._input_cells[key].setText(str(int(value)))
+                self._input_cells[key].setText(f"{int(value)} /s")
+        if totals:
+            for key, total in totals.items():
+                if key in self._input_totals and total is not None:
+                    self._input_totals[key].setText(f"累计 {int(total):,} 次")
 
     # ---------------------------------------------------------- data entry
     def update(self, data: dict) -> None:
@@ -328,8 +355,14 @@ class StatsPage(QWidget):
                                if k in stream})
         inputs = data.get("input")
         if isinstance(inputs, dict):
-            self.set_input_rates(inputs.get("mouse"), inputs.get("keyboard"),
-                                 inputs.get("touch"), inputs.get("pen"))
+            self.set_input_rates(
+                inputs.get("mouse"),
+                inputs.get("keyboard"),
+                inputs.get("touch"),
+                inputs.get("pen"),
+                clipboard=inputs.get("clipboard"),
+                totals=data.get("inputTotals") if isinstance(data.get("inputTotals"), dict) else None,
+            )
         tablet = {k: data[k] for k in ("fps", "rtt", "decodeQueue", "drop")
                   if k in data}
         if tablet:
