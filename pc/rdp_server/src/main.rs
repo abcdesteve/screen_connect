@@ -377,7 +377,6 @@ fn run_capture_worker(
                 let egfx_active =
                     gfx_handle.is_some() && gfx_shared.is_ready() && !encoder_failed;
                 if egfx_active {
-                    egfx_surface_id = None;
                     encoder = None;
                     if let Some(ref gfx) = gfx_handle {
                         let sid = {

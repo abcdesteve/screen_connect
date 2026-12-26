@@ -1,13 +1,58 @@
-这是一个类似华为的多屏协同的软件，分为pc端与移动端，目前只管win11与安卓12及以上的设备，win11端采用python+pyside6+qfluentwidgets开发，安卓端采用flutter+material设计开发（dart负责界面与大部分逻辑，允许使用kotlin来调用安卓端的特殊能力与权限），目前已经完成了部分开发
-现在你需要按照下面的要求对整个应用进行重构：
-1. 串流协议使用rdp与moonlight双协议，请自行下载引用对应的库并对接到实际代码中，原本的串流采用自行捕获压制，延迟太高了，直接用成熟方案，不要重复造轮子（如freerdp库之类的）
-2. 整个软件分为关闭/手机镜像/电脑镜像/拓展/共享4个模式：
-手机镜像模式下与华为手机的多屏协同一样，捕获安卓整个屏幕，在win端以窗口展示，窗口需要支持置顶，下方需要有安卓3大金刚键（无论安卓端是全面屏手势还是3大金刚键）
-电脑镜像模式下捕获电脑的屏幕显示在安卓设备上，在win端软件内需要提供cmbbox选择屏幕，安卓端以适应模式比例展示，不要拉伸，此时安卓需要打开软件，直接进入投屏页即可，因此不需要悬浮窗等特殊权限
-拓展模式下win端使用parsecvdd驱动创建与安卓设备相同分辨率的虚拟屏幕，其余与镜像模式相似
-共享模式下win端使用parsecvdd创建与安卓设备分辨率相同的虚拟屏幕，但不需要串流，2个设备独立运行彼此的软件，但是当鼠标移动到虚拟屏幕上时鼠标需要穿透至安卓端，可能需要无障碍权限，此时安卓端软件需要保持后台运行，此外在该模式下win端的应用如果来到了虚拟屏幕上则要在安卓端对应位置创建悬浮窗展示对应画面，可能会有多个软件需要展示，软件也可能卡在2个屏幕中间，安卓端只需要展示虚拟屏幕一侧露出的部分
-除了关闭模式下所有模式都需要支持剪贴板双向同步，你需要自行去重/补传/防死循环，还需要检测输入焦点，当安卓端需要输入时请转发windows的键盘输入，安卓端可能需要输入法权限，你自行决定用哪一方的ime作为中文输入方案，最好用安卓端的ime，可能需要无障碍注入键盘事件，但如果使用win端的ime要保证在共享模式下ime能被看见，而不是在不可见的虚拟屏幕上
-镜像与拓展模式下需要将安卓的手写笔输入映射为windows端的触控设备输入
-3. 需要提供设置页给用户调整串流的参数，如码率等
-4. 双端的首页都需要有模式切换组件，且需要双向同步，win端可以使用SegmentedWidget
-5. 连接方式为有线/无线，目前的方案是用adb reverse联通，这部分的代码你可以保留，或者按需更改
+# AGENT.md — 项目背景与协作维护指南
+
+> 本文件供后续参与开发的协作者或 AI 助手快速理解项目当前状态、硬性约束与验证标准。历史重构需求（五模式、RDP/Moonlight 双协议、Parsec VDD 旋转、共享悬浮窗、双源手机镜像、16 KB 对齐、统计页与无障碍检测）均已完成并合入 `main`。
+
+---
+
+## 1. 当前系统核心事实
+
+- **技术栈**：
+  - Windows 11 宿主（`pc/`）：Python 3.12 + PySide6 + `qfluentwidgets` + 内置 Rust `ironrdp-server`（`pc/rdp_server/` -> `tools/screenconnect-rdp-server.exe`）。
+  - Android 12+ 客户端（`mobile/`）：Flutter + Material 3 + Kotlin + Rust JNI（`mobile/android/app/src/main/rust/sc_rdp_client/` -> `libsc_rdp_client.so`）+ C JNI（`mobile/android/app/src/main/cpp/` -> `libsc_moonlight.so`）。
+- **核心串流与控制链路**：
+  - `pc_mirror` / `extend`：RDP（DXGI + Windows Media Foundation H.264 MFT + MS-RDPEGFX AVC420，60+ FPS；Android NDK `AMediaCodec` 零拷贝解码）或 Moonlight（Sunshine/Apollo + `moonlight-common-c`）。
+  - `phone_mirror`：`scrcpy-server` 与 Android 14+ 原生 `MediaProjection` 单应用/整屏投屏双源可切。
+  - `share`：Parsec VDD 虚拟屏（不推全屏流）+ `ShareController` 鼠标穿透 + `ShareWindowTracker` 跨屏窗口裁切推流 (`SSW1`) + `ShareOverlayManager` 悬浮窗 + 双方案中文 IME。
+  - 控制面：`pc/transport/server.py` WebSocket `:8765`，全模式（非 `closed`）启用 `ClipboardSyncManager`。
+
+---
+
+## 2. 不可违背的工程约束
+
+1. **Android 16 KB 页大小对齐**：
+   - 严禁引入 4 KB 对齐的预编译 `.so`（如旧版 OpenSSL `libcrypto.so`/`libssl.so`）。
+   - 修改 C/C++/Rust 原生代码后，必须执行 `zipalign -c -P 16 -v 4` 与 `llvm-readelf -l` 验证所有 `.so` 的 `LOAD` 段对齐为 `0x4000`。
+2. **Win32 非管理员触控注入兼容性（`pc/input/injector.py`）**：
+   - `CreateSyntheticPointerDevice` 在非管理员下返回 `ERROR_ACCESS_DENIED (5)` 属正常现象，必须保留 `InitializeTouchInjection` + `InjectTouchInput` 回退路径。
+   - `InjectTouchInput` 回退路径**绝对不要**填充 `frameId`、`POINTER_FLAG_PRIMARY`、`POINTER_FLAG_CONFIDENCE` 或 `Raw` 坐标字段（否则稳定报 `GetLastError=87`）。
+3. **PyAV / FFmpeg 帧步长对齐（`pc/ui/phone_mirror_window.py`）**：
+   - 构造 `QImage` 前必须对 numpy RGB 数组执行 `np.ascontiguousarray(rgb)` 并显式传入 `int(rgb_c.strides[0])`，避免奇数或非 16 对齐分辨率（如 `858x1920`）触发 `BufferError` 导致黑屏。
+4. **Parsec VDD 限制与行为（`pc/virtual_display/`）**：
+   - 必须保持 ≤100 ms 的 `IOCTL_UPDATE` 保活心跳；建屏时若遇到竖屏尺寸需先按横屏建屏再旋转；多屏模式下优先放置在虚拟桌面最右侧避免坐标重叠。
+5. **第三方上游目录勿随意改动**：
+   - `parsec-vdd-main/` 与 `mobile/android/app/src/main/cpp/moonlight-common-c/` 属于上游参考/依赖源码，不要修改其上游文档。
+
+---
+
+## 3. 提交前必须通过的验证
+
+1. **PC Python**：
+   ```powershell
+   pc\.venv\Scripts\python.exe -m py_compile pc\main.py pc\ui\main_window.py pc\transport\server.py pc\capture\dxgi_capture.py pc\streaming\moonlight_host.py pc\streaming\rdp_host.py pc\streaming\scrcpy_host.py pc\input\injector.py pc\input\keyboard_capture.py
+   pc\.venv\Scripts\python.exe pc\tests\test_core.py
+   ```
+2. **PC Rust RDP 服务端**（仅改动 `pc/rdp_server/` 时）：
+   ```powershell
+   cd pc\rdp_server
+   cargo build --release
+   Copy-Item -Force target\release\screenconnect-rdp-server.exe ..\..\tools\screenconnect-rdp-server.exe
+   ```
+   确认 0 warning 并冒烟测试 `--port 13390` TCP 监听正常。
+3. **Android 客户端**（改动 `mobile/` 时）：
+   ```powershell
+   cd mobile
+   flutter analyze
+   flutter build apk --debug --target-platform android-arm64
+   zipalign -c -P 16 -v 4 build\app\outputs\flutter-apk\app-debug.apk
+   ```
+4. **提交规范**：每次完成一组需求并验证通过后，整理为单个简洁 commit 推送至 `origin/main`。

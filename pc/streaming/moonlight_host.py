@@ -8,7 +8,6 @@ and provides connection details to the Android `moonlight-common-c` client.
 from __future__ import annotations
 
 import logging
-import os
 import shutil
 import socket
 import subprocess
@@ -34,12 +33,6 @@ _INSTALL_CANDIDATES = (
     Path(r"C:\Program Files\Apollo\sunshine.exe"),
     Path(r"C:\Program Files\Sunshine\sunshine.exe"),
     Path(r"C:\Program Files (x86)\Sunshine\sunshine.exe"),
-)
-
-# Official LizardByte / Sunshine portable Windows zip release URL pattern
-SUNSHINE_LATEST_PORTABLE_URL = (
-    "https://github.com/LizardByte/Sunshine/releases/latest/download/"
-    "sunshine-windows-portable.zip"
 )
 
 
@@ -117,9 +110,11 @@ class MoonlightHostManager:
 
         if on_progress:
             on_progress("正在解压 Sunshine…")
-        with zipfile.ZipFile(zip_path, "r") as zf:
-            zf.extractall(PORTABLE_DIR)
-        zip_path.unlink(missing_ok=True)
+        try:
+            with zipfile.ZipFile(zip_path, "r") as zf:
+                zf.extractall(PORTABLE_DIR)
+        finally:
+            zip_path.unlink(missing_ok=True)
 
         # Locate sunshine.exe inside unpacked folder (may be nested one level)
         for p in PORTABLE_DIR.rglob("sunshine.exe"):
@@ -227,16 +222,19 @@ class MoonlightHostManager:
         conf_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
     def _spawn_sunshine(self, exe: Path, conf_file: Path) -> None:
+        """Seed default WebUI credentials and launch Sunshine in the background."""
         log.info("Launching Sunshine host: %s %s", exe, conf_file)
-        # Ensure default web credentials exist on first launch
-        subprocess.run(
-            [str(exe), "--creds", self._settings.moonlight_username,
-             self._settings.moonlight_password],
-            cwd=str(exe.parent),
-            capture_output=True,
-            timeout=5,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
+        try:
+            subprocess.run(
+                [str(exe), "--creds", self._settings.moonlight_username,
+                 self._settings.moonlight_password],
+                cwd=str(exe.parent),
+                capture_output=True,
+                timeout=5,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            log.debug("Sunshine --creds bootstrap skipped: %s", exc)
         self._proc = subprocess.Popen(
             [str(exe), str(conf_file)],
             cwd=str(exe.parent),

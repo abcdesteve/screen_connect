@@ -1,48 +1,124 @@
-# ScreenConnect 传输与控制协议 v3（双串流协议 + 五模式）
+# ScreenConnect 通信与串流协议规范（Protocol v3）
 
-控制通道使用 WebSocket（PC 为服务端，默认端口 `:8765`，支持有线 `adb reverse` 与无线局域网直连）；
-音视频主串流全面采用成熟协议引擎，避免自研压制的高延迟：
-
-- **电脑 → 安卓（电脑镜像 `pc_mirror` / 拓展 `extend`）**：**RDP 与 Moonlight 双协议**，可在双端设置页自由切换并实时同步：
-  - **RDP 协议**：PC 端内置 Rust `ironrdp-server`（支持 Win11 家庭版与专业版、不锁屏、支持单屏与 Parsec VDD 虚拟屏、支持旋转时动态改分辨率），同时兼容 FreeRDP Shadow (`wfreerdp-shadow-cli`) 与 Windows 原生 RDP (`:3389`)；安卓端使用 Rust `ironrdp` 原生 JNI (`libsc_rdp_client.so`) 直出 Flutter Texture。支持 `adb reverse tcp:3390 tcp:3390` 单线有线连接。
-  - **Moonlight 协议**：PC 端管理 Sunshine / Apollo 宿主（自动配置目标显示器 `output_name`、编码格式、帧率、码率及 PIN 配对）；安卓端内置编译官方 **`moonlight-common-c`** (`libsc_moonlight.so`) + Android 硬件 `MediaCodec` 解码。
-- **安卓 → 电脑（手机镜像 `phone_mirror`）**：PC 端集成官方 **`scrcpy-server`**，在置顶 PySide6 窗口中实时渲染安卓整屏，底部常驻「返回 / 主页 / 多任务」三大金刚键（无视安卓当前导航模式）。
-- **共享模式（`share`）**：PC 端创建与安卓同分辨率的 Parsec VDD 虚拟屏（不推全屏流），鼠标移入虚拟屏空白区即穿透操控安卓；**拖入或跨在物理屏与虚拟屏交界处的 Windows 应用窗口**，由 PC 裁切仅露出虚拟屏的部分，推送布局与增量帧（二进制魔数 `0x53535731`），安卓端通过系统悬浮窗（`TYPE_APPLICATION_OVERLAY`）在对应位置多窗口悬浮展示并回传触控操作。
+ScreenConnect 将 **控制信令（WebSocket `:8765`）** 与 **高带宽主画面串流（RDP / Moonlight / scrcpy）** 解耦；仅共享模式悬浮窗（`SSW1`）与 Android 14+ 原生单应用投屏（`SSP1`）复用 WebSocket 二进制帧。
 
 ---
 
-## 1. 五种协同模式（双端首页双向同步）
+## 1. 端口与传输通道
 
-| mode | 名称 | PC 端行为 | 安卓端行为 |
+| 端口 | 协议 | 方向 | 用途 |
 |---|---|---|---|
-| `closed` | 关闭 | 停止所有串流/虚拟屏/剪贴板，保持 WS 连接 | 回到首页，释放串流引擎/悬浮窗/前台服务 |
-| `phone_mirror` | 手机镜像 | 启动 `scrcpy-server`，打开置顶窗口 + 底部三大金刚键 | 保持连接与剪贴板同步 |
-| `pc_mirror` | 电脑镜像 | 按 ComboBox 所选显示器启动 RDP/Moonlight 串流 | 直接进入全屏串流页（`BoxFit.contain` 等比适应，无需悬浮窗权限），支持手写笔/触控回传与自动旋转 |
-| `extend` | 拓展 | 创建与安卓同分辨率的 Parsec VDD 虚拟屏并启动 RDP/Moonlight 串流；**收到 `rotate` 同步原地旋转虚拟屏** | 直接进入全屏串流页，自由 4 向自动旋转，支持手写笔/触控回传 |
-| `share` | 共享 | 创建同分辨率 Parsec VDD（不推全屏流）；鼠标穿透；追踪跨入虚拟屏的 Win 窗口并裁切推流；支持双 IME；**收到 `rotate` 同步原地旋转虚拟屏** | 后台前台服务保活；显示虚拟光标与悬浮 Win 窗口；无障碍检测输入框焦点；后台监听旋转上报 |
+| `8765` | WebSocket (TCP) | Android → PC | 主控制信令、输入事件、剪贴板、旋转、`SSW1`/`SSP1` 二进制帧 |
+| `3390` | RDP (TCP) | Android → PC | 内置 `screenconnect-rdp-server.exe`（DXGI + MS-RDPEGFX AVC420 H.264） |
+| `3389` | RDP (TCP) | Android → PC | 可选 Windows 原生 TermService（仅专业版） |
+| `47984 / 47989 / 47990 / 48010` | HTTPS/HTTP/RTSP | Android → PC | 可选 Moonlight (Sunshine / Apollo) 控制与串流 |
+| `27183` | TCP (`adb forward`) | PC → Android | 手机镜像 `scrcpy-server` 视频与控制套接字 |
+
+> 有线 USB 连接时，PC 端 `pc/adb.py` 自动维护 `adb reverse`（`8765`、`3390` 及 Moonlight TCP 端口），安卓端直接连接 `127.0.0.1` 即可零延迟穿透。
 
 ---
 
-## 2. 控制通道 JSON 消息（`:8765`）
+## 2. 五种协同模式定义
 
-### 安卓 → PC
-- `hello`: `{"t":"hello","name":"Android","model":"android","w":2560,"h":1600,"rotation":0}`
-- `mode`: `{"t":"mode","mode":"closed|phone_mirror|pc_mirror|extend|share"}`
-- `rotate`: `{"t":"rotate","w":1600,"h":2560,"rotation":90}`（前台/后台旋转均触发；拓展与共享模式同步旋转 VDD）
-- `stream_params`: `{"t":"stream_params","protocol":"rdp|moonlight","codec":"hevc|h264|av1","fps":60,"bitrateKbps":12000,"scale":1.0,"imeMode":"android|windows"}`
-- `input`: 手写笔（压力/倾斜/旋转/侧键）与多点触控批量事件（`pc_mirror` / `extend` 映射到 Windows Ink `InjectTouchInput`）
-- `focus`: `{"t":"focus","editable":true}`（共享模式安卓输入框焦点通知）
-- `share_win_input`: `{"t":"share_win_input","id":12345,"type":"down|move|up|wheel","x":0.5,"y":0.5,"button":1}`
-- `clipboard` / `clipboard_ack`: 携带 SHA-256 短哈希与递增序号，防死循环、去重、补传（除 `closed` 外全模式启用）
-- `moonlight_pin`: `{"t":"moonlight_pin","pin":"1234","name":"ScreenConnect-Android"}`
+| `mode` 值 | 中文名 | PC 端行为 | 安卓端行为 |
+|---|---|---|---|
+| `closed` | 关闭 | 停止串流、VDD、剪贴板与手机镜像，保留 WS 连接 | 回到连接页，释放串流引擎、悬浮窗与前台服务 |
+| `phone_mirror` | 手机镜像 | 打开置顶 `PhoneMirrorWindow`（支持 `scrcpy` 或 `android_cast` 双源） | `scrcpy` 下保持保活与剪贴板；`android_cast` 下拉起 `MediaProjection` 推流 `SSP1` |
+| `pc_mirror` | 电脑镜像 | 按所选物理屏启动 RDP 或 Moonlight 服务端 | 进入全屏 `VideoScreen`（`BoxFit.contain`），回传触摸屏/Windows Ink 输入 |
+| `extend` | 拓展 | 创建同分辨率 Parsec VDD 并启动 RDP/Moonlight；收到 `rotate` 同步原地旋转 VDD 并热更新分辨率 | 进入全屏 `VideoScreen`，支持 4 向自由自动旋转与触控/笔回传 |
+| `share` | 共享 | 创建同分辨率 Parsec VDD（不推全屏流）；鼠标穿透；裁切跨入 VDD 的 Win 窗口推流 `SSW1`；同步 VDD 旋转 | 启动前台服务；绘制虚拟光标与 `TYPE_APPLICATION_OVERLAY` 悬浮窗；无障碍焦点感知与 IME 注入 |
 
-### PC → 安卓
-- `hello`: 握手回执
-- `config`: `{"t":"config","mode":"...","protocol":"...","stream":{...}}`（同步模式、串流参数与 RDP/Moonlight 连接详情）
-- `stream_params`: 串流参数变更推送
-- `share_windows`: `{"t":"share_windows","windows":[{"id":123,"title":"...","x":0.1,"y":0.2,"w":0.5,"h":0.6,"z":0}]}`
-- `cross` / `vmouse` / `vclick` / `vwheel` / `vkey`: 共享模式键鼠穿透与 IME 文本注入
-- `clipboard` / `clipboard_ack`: 双向剪贴板同步与确认
+---
 
-### 二进制帧（共享模式悬浮窗）
-- 20 字节小端头：`magic=0x53535731 ("SSW1")` (u32) + `window_id` (u64) + `z_order` (u32) + `payload_len` (u32) + JPEG 数据。
+## 3. 控制通道 JSON 消息（`:8765`）
+
+所有文本帧均为 UTF-8 JSON 对象，通过字段 `"t"` 区分消息类型。
+
+### 3.1 握手与模式/参数同步
+
+- **`hello`（双向）**
+  - Android → PC: `{"t":"hello","name":"Xiaomi Pad","model":"android","w":2560,"h":1600,"rotation":0}`
+  - PC → Android: `{"t":"hello","name":"PC","model":"windows","w":2560,"h":1600,"protocolVersion":3}`
+- **`mode`（Android → PC）**：`{"t":"mode","mode":"closed|phone_mirror|pc_mirror|extend|share"}`
+- **`config`（PC → Android）**：下发当前生效模式、协议、帧率、码率及串流端点元数据：
+  ```json
+  {
+    "t": "config",
+    "mode": "pc_mirror",
+    "protocol": "rdp",
+    "fps": 60,
+    "bitrateKbps": 12000,
+    "codec": "h264",
+    "scale": 1.0,
+    "imeMode": "android",
+    "phoneMirrorSource": "scrcpy",
+    "stream": { "protocol": "rdp", "port": 3390, "w": 1920, "h": 1080, "fps": 60, "bitrateKbps": 12000 }
+  }
+  ```
+- **`stream_params`（双向）**：热更新协议与画质参数（`protocol`、`codec`、`fps`、`bitrateKbps`、`scale`、`imeMode`、`phoneMirrorSource`）。
+- **`rotate`（Android → PC）**：`{"t":"rotate","w":1600,"h":2560,"rotation":90}`（前台/后台均由 `OrientationMonitor` 上报）。
+- **`stats`（Android → PC）**：`{"t":"stats","fps":59.8,"decodeMs":4.2,"w":1920,"h":1080}`。
+- **`ping` / `pong`**：心跳保活。
+
+### 3.2 输入与手写笔（Android → PC）
+
+- **`input`**：批量触控与手写笔事件（归一化坐标 `0.0..1.0`）：
+  ```json
+  {
+    "t": "input",
+    "events": [
+      {
+        "id": 1, "type": "down|move|up|hover", "tool": "finger|pen|eraser",
+        "x": 0.5, "y": 0.5, "pressure": 0.72,
+        "tiltX": 12.0, "tiltY": -5.0, "orientation": 0.0,
+        "buttons": 0, "size": [0.02, 0.02]
+      }
+    ]
+  }
+  ```
+- **`key` / `wheel`**：安卓端软键盘或外接键鼠回传至 PC。
+
+### 3.3 共享模式信令（`share`）
+
+- **PC → Android**：
+  - `cross`：`{"t":"cross","active":true,"x":0.02,"y":0.5}`（鼠标进入/离开安卓）
+  - `vmouse`：`{"t":"vmouse","x":0.4,"y":0.6}`（虚拟光标位置）
+  - `vclick` / `vdrag` / `vwheel` / `vnav`：触发无障碍点击、拖拽、滚动与系统导航（`back|home|recents`）
+  - `vkey`：`{"t":"vkey","name":"Enter","text":""}`（键盘/IME 文本提交）
+  - `share_windows`：跨屏 Windows 窗口归一化矩形与层级列表
+- **Android → PC**：
+  - `focus`：`{"t":"focus","editable":true}`（安卓输入框焦点状态变化）
+  - `share_win_input`：`{"t":"share_win_input","id":12345,"type":"down|move|up|wheel","x":0.5,"y":0.5,"button":1}`
+
+### 3.4 手机原生投屏与 Moonlight 配对
+
+- **`phone_cast_cmd`（PC → Android）**：`{"t":"phone_cast_cmd","action":"start|stop","bitrateMbps":8,"maxFps":60,"maxSize":1920}`
+- **`phone_cast_state`（Android → PC）**：`{"t":"phone_cast_state","state":"started|stopped|denied|error","w":1080,"h":2400,"msg":""}`
+- **`phone_cast_request`（Android → PC）**：`{"t":"phone_cast_request","source":"scrcpy|android_cast"}`
+- **`moonlight_pin`（Android → PC）**：`{"t":"moonlight_pin","pin":"1234","name":"ScreenConnect-Android"}`
+
+### 3.5 全局双向剪贴板（非 `closed` 全模式）
+
+- **`clipboard`（双向）**：`{"t":"clipboard","text":"...","hash":"<sha256前16位>","seq":42}`
+- **`clipboard_ack`（双向）**：`{"t":"clipboard_ack","hash":"<sha256前16位>"}`
+
+---
+
+## 4. 二进制帧格式（Little-Endian）
+
+### 4.1 共享模式悬浮窗帧（PC → Android，`SSW1`）
+20 字节固定头 + JPEG 负载：
+- `u32 magic` = `0x53535731` (`"SSW1"`)
+- `u64 window_id`（Win32 HWND）
+- `u32 z_order`
+- `u32 payload_len`
+- `u8[payload_len]`：裁切区域 JPEG 数据
+
+### 4.2 安卓原生投屏视频帧（Android → PC，`SSP1`）
+20 字节固定头 + H.264 Annex-B 负载：
+- `u32 magic` = `0x53535031` (`"SSP1"`)
+- `u32 flags`（bit 0 = codec config SPS/PPS，bit 1 = keyframe）
+- `u32 width`
+- `u32 height`
+- `u32 payload_len`
+- `u8[payload_len]`：H.264 Annex-B NAL 单元数据

@@ -51,11 +51,9 @@ class MainActivity : FlutterActivity() {
 
         val messenger = engine.dartExecutor.binaryMessenger
 
-        // Register dual-protocol streaming engine (RDP + Moonlight) & legacy MediaCodec fallback
+        // Register dual-protocol streaming engine (RDP + Moonlight)
         engine.plugins.add(StreamEngineManager)
         StreamEngineManager.registerWith(messenger)
-        engine.plugins.add(MediaCodecService)
-        MediaCodecService.registerWith(messenger)
 
         // Stylus / touch EventChannel
         EventChannel(messenger, "screenconnect/pen")

@@ -9,7 +9,7 @@ use ironrdp_server::{
     ServerEventSender,
 };
 use ironrdp_svc::ChannelFlags;
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
 /// Shared synchronization state between `ScreenGfxFactory` (ironrdp-server DVC callbacks)
@@ -17,7 +17,6 @@ use tracing::{debug, info, warn};
 pub struct ScreenGfxShared {
     event_tx: StdMutex<Option<mpsc::UnboundedSender<ServerEvent>>>,
     ready: AtomicBool,
-    ready_notify: Notify,
 }
 
 impl ScreenGfxShared {
@@ -25,7 +24,6 @@ impl ScreenGfxShared {
         Arc::new(Self {
             event_tx: StdMutex::new(None),
             ready: AtomicBool::new(false),
-            ready_notify: Notify::new(),
         })
     }
 
@@ -45,18 +43,10 @@ impl ScreenGfxShared {
 
     pub fn mark_ready(&self) {
         self.ready.store(true, Ordering::Release);
-        self.ready_notify.notify_waiters();
     }
 
     pub fn mark_closed(&self) {
         self.ready.store(false, Ordering::Release);
-        self.ready_notify.notify_waiters();
-    }
-
-    pub async fn wait_ready(&self) {
-        while !self.ready.load(Ordering::Acquire) {
-            self.ready_notify.notified().await;
-        }
     }
 
     /// Drains queued PDUs from `GraphicsPipelineServer` and sends them through `ServerEvent::Egfx`.

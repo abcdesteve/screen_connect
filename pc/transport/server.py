@@ -50,6 +50,7 @@ class WsServer(QObject):
         self._ws = None
 
     async def start(self) -> None:
+        """Start listening for Android client WebSocket connections on `0.0.0.0:port`."""
         self._loop = asyncio.get_running_loop()
         self._server = await serve(
             self._handler, "0.0.0.0", self._port, max_size=16 * 1024 * 1024
@@ -57,21 +58,31 @@ class WsServer(QObject):
         log.info("host ws listening on :%d", self._port)
 
     async def _handler(self, ws) -> None:
+        """Handle a single client WebSocket session until disconnect."""
         self._ws = ws
         try:
             async for msg in ws:
                 if isinstance(msg, bytes):
                     self._handle_binary(msg)
                 else:
-                    self._handle_json(json.loads(msg))
+                    try:
+                        payload = json.loads(msg)
+                    except (ValueError, TypeError) as exc:
+                        log.warning("malformed JSON from tablet: %s", exc)
+                        continue
+                    if isinstance(payload, dict):
+                        self._handle_json(payload)
         except websockets.ConnectionClosed:
             pass
+        except Exception as exc:
+            log.warning("ws session error: %s", exc)
         finally:
             if self._ws is ws:
                 self._ws = None
             self.tablet_disconnected.emit("closed")
 
     def _handle_binary(self, data: bytes) -> None:
+        """Dispatch binary frames from Android (currently `SSP1` MediaProjection H.264)."""
         if len(data) < 20:
             return
         magic, flags, w, h, payload_len = struct.unpack_from("<IIIII", data, 0)
@@ -81,6 +92,7 @@ class WsServer(QObject):
             log.debug("binary from tablet (%d bytes, magic=0x%08x)", len(data), magic)
 
     def _handle_json(self, data: dict) -> None:
+        """Route decoded JSON control messages to Qt signals."""
         t = data.get("t")
         if t == "hello":
             self.tablet_connected.emit(data)
@@ -149,16 +161,30 @@ class WsServer(QObject):
         else:
             log.debug("unknown client message: %s", t)
 
+    async def _send_coro(self, ws, payload: str | bytes) -> None:
+        """Safely send a frame on the asyncio loop, swallowing closed-socket races."""
+        try:
+            await ws.send(payload)
+        except websockets.ConnectionClosed:
+            pass
+        except Exception as exc:
+            log.debug("ws send skipped: %s", exc)
+
     def send_json(self, obj: dict) -> None:
-        if self._loop and self._ws:
+        """Thread-safely enqueue a JSON control message to the connected client."""
+        loop, ws = self._loop, self._ws
+        if loop and ws and not loop.is_closed():
             asyncio.run_coroutine_threadsafe(
-                self._ws.send(json.dumps(obj, ensure_ascii=False)), self._loop
+                self._send_coro(ws, json.dumps(obj, ensure_ascii=False)), loop
             )
 
     def send_video(self, payload: bytes) -> None:
-        if self._loop and self._ws:
-            asyncio.run_coroutine_threadsafe(self._ws.send(payload), self._loop)
+        """Thread-safely enqueue a binary packet (e.g. `SSW1` overlay frame) to the client."""
+        loop, ws = self._loop, self._ws
+        if loop and ws and not loop.is_closed():
+            asyncio.run_coroutine_threadsafe(self._send_coro(ws, payload), loop)
 
     def stop(self) -> None:
+        """Close the listening WebSocket server socket."""
         if self._server:
             self._server.close()

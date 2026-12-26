@@ -507,6 +507,9 @@ class PhoneMirrorWindow(QWidget):
         self._canvas.clear_image()
 
     def _on_frame_bg(self, rgb: np.ndarray, w: int, h: int) -> None:
+        """Convert a decoded RGB888 numpy frame on a worker thread to a Qt-safe QImage."""
+        if w <= 0 or h <= 0 or rgb is None or rgb.size == 0:
+            return
         # Ensure C-contiguous buffer! FFmpeg pads linesize to 32-byte alignment
         # (e.g. 858*3=2574 -> stride 2592), which causes PySide6 QImage(rgb.data)
         # to raise BufferError: underlying buffer is not C-contiguous!

@@ -30,9 +30,6 @@ _NAME_TO_VK = {
     "windows": "MetaLeft", "cmd": "MetaLeft", "app": "App",
 }
 _SPECIAL = {"shift", "ctrl", "alt", "windows", "cmd"}
-_KEYMAP_FALLBACK = str.maketrans(
-    {" ": "Space", "!": "1", '"': "2", "#": "3", "$": "4", "%": "5",
-     "&": "6", "'": "7", "(": "8", ")": "9", "*": "0"})  # rare shunts
 
 
 def _to_vk_name(name: str) -> str:
@@ -90,8 +87,8 @@ class KeyboardMonitor(threading.Thread):
             if name not in _SPECIAL and not _NAME_TO_VK.get(name):
                 text = self._text_for_event(event, name)
             self._on_key(_to_vk_name(name), text, True)
-        except Exception:
-            pass  # never break the hook chain because of our own handler
+        except Exception as exc:
+            log.debug("keyboard hook handler ignored error: %s", exc)
 
     @staticmethod
     def _text_for_event(event, name: str) -> str:

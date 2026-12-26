@@ -1,23 +1,26 @@
-# 任务清单
+# 项目进度与任务清单
 
-- [x] **T0 环境**：ACL 修复、uv venv 3.12、PySide6/qfluentwidgets/av/websockets/pywin32 入项目 venv
-- [x] **T1 架构与协议**：ARCHITECTURE.md、docs/PROTOCOL.md（二进制帧头 0x53534331 + Annex-B；JSON 消息）
-- [x] **T2 PC 通信层**：transport/server.py（WS 服务端 8765，平板拨入）+ adb.py（reverse 隧道）
-- [x] **T3 PC 输入层**：mouse_capture（WH_MOUSE_LL）、keyboard_capture、injector（SendInput + PT_PEN InjectTouchInput）
-- [x] **T4 PC 画面链路**：capture（DXGI/gdigrab）、encode（NVENC/libx265）、stream/pump（分帧+封头）
-- [x] **T5 PC UI**：Fluent 主窗口（连接页含三模式段选、统计页、设置页）+ SecondaryWindow（共享焦点）
-- [x] **T6 安卓壳**：MainActivity.kt（PenStylusPlugin MotionEvent → EventChannel；MediaCodecService Flutter 插件）
-- [x] **T7 安卓 Dart**：ws_client、input_bridge、main（Session 状态机）、connection_screen、video_screen、theme
-- [x] **T8 P1 联调准备**：握手修复（PC 回 hello 回执，m01838）、安卓平台目录迁移（内置 Kotlin，嵌套 android/android 已消除）、双端日志层
-- [ ] **T9 P2 画面链路联调**：镜像/拓展模式解码渲染验证（待用户真机）
-- [ ] **T10 P3 手写笔联调**：MPencil2 → Windows Ink（压力/倾斜）
-- [ ] **T11 P4 UI 打磨**：设置持久化、自动发现优化、错误提示
-- [ ] **T12 P5 真机验收**：两套安卓设备（12/17）回归
-- [x] **T13 代码卫生**：安卓端命名统一、死代码清理、日志面板；PC端死包/死代码删除、HostServer→WsServer、页面拆分、pyproject 入口修正
+## 已完成里程碑
 
-## 阻塞/待办说明
+- [x] **M1 基础框架与控制面**：Python 3.12 + PySide6 Fluent UI 主窗口、WebSocket 控制服务 (`:8765`)、ADB 多端口 `reverse`/`forward` 自动化、双端日志与配置持久化。
+- [x] **M2 五种协同模式状态机**：完整实现 `closed` / `phone_mirror` / `pc_mirror` / `extend` / `share` 五模式双端实时同步与首页联动协议切换栏。
+- [x] **M3 高性能 RDP 串流引擎（DXGI + MS-RDPEGFX AVC420）**：
+  - PC 端内置 Rust `screenconnect-rdp-server.exe`（DXGI Desktop Duplication + Windows Media Foundation 硬件 H.264 编码器，实测 60+ FPS，支持真实码率控制与动态热缩放）。
+  - Android 端 Rust `libsc_rdp_client.so`（`ironrdp` + NDK `AMediaCodec` 零拷贝渲染到 Flutter `SurfaceTexture`，兼容无 EGFX 场景位图回退）。
+- [x] **M4 Moonlight 双协议支持**：PC 端自动管理 Sunshine / Apollo 宿主与 PIN 配对；Android 端基于官方 `moonlight-common-c` + 纯 C 密码学构建 `libsc_moonlight.so`，彻底移除 4 KB 未对齐 OpenSSL 预编译库，通过 Android 16 KB 页大小对齐校验。
+- [x] **M5 双源手机镜像**：支持 `scrcpy-server`（含 32B 行步长对齐修复、无缓冲低延迟解码、底部常驻三大金刚键）与 Android 14+ 原生 `MediaProjection` 单应用/整屏投屏（`SSP1` 推流 + 无障碍反向操控）。
+- [x] **M6 Parsec VDD 虚拟屏与 4 向自动旋转**：支持 UAC 驱动安装检测、横屏归一化建屏、多显示器最右侧自动排布、安卓前/后台 4 向旋转同步原地旋转虚拟屏。
+- [x] **M7 共享模式与全局剪贴板**：支持鼠标滑入 VDD 穿透操控安卓（`GetCursorPos` + 60 Hz 兜底轮询）、跨屏 Windows 窗口裁切悬浮展示（`SSW1`）、双方案中文 IME、全模式 SHA-256 去重防回声双向剪贴板。
+- [x] **M8 输入与体验修复**：
+  - 修复非管理员权限下 `CreateSyntheticPointerDevice` (`err=5`) 回退 `InjectTouchInput` 时报 `err=87` 的问题，PC 镜像/拓展触控与手写笔均可用。
+  - 统计页纳入剪贴板 / 鼠标 / 键盘 / 触控 / 手写笔实时频率与累计次数。
+  - 安卓端启动时自动检测无障碍权限并弹窗引导开启。
+- [x] **M9 代码清理与文档重构**：清除历史遗留死模块（`pc/encode`、`pc/stream`、`pc/display`、`cursor_composite`、`probe_*.py`、`MediaCodecService.kt`），清理 Rust 编译告警并重写全部项目文档。
 
-- 连接排障：握手修复已在服务端脚本验证通过（HANDSHAKE-OK）；**用户需重新构建 APK**（旧 APK 早于修复，
-  且现在带日志面板可定位）。若仍失败：读连接页底部日志面板的 `connect failed` 行（含异常类型与 URI）。
-- `mobile/android/local.properties` 的 `flutter.sdk` 需指向本机 Flutter 路径（整理时已随工程移入 mobile/，确认值正确即可）。
-- windows-capture（可选依赖）：`uv pip install windows-capture` 后走 DXGI 免 CPU 拷贝，否则自动走 gdigrab。
+---
+
+## 后续可选增强（非阻塞）
+
+- [ ] **真机多机型长时回归**：覆盖 Android 12 / 14 / 15 / 17 长时间串流稳定性、休眠唤醒恢复与不同手写笔型号压感曲线微调。
+- [ ] **Moonlight 自动发现体验**：进一步简化 Sunshine 首次启用 WebUI 凭据与 PIN 自动配对交互。
+- [ ] **Windows 打包发布**：使用 PyInstaller / Nuitka 打包绿色单目录版本，免去终端安装 Python 环境。

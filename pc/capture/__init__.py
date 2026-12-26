@@ -1,2 +1,2 @@
-"""Capture package: frame grabbers (DXGI preferred, gdigrab fallback)."""
-from .dxgi_capture import DesktopGrabber  # noqa: F401
+"""Display enumeration helpers for ScreenConnect PC."""
+from .dxgi_capture import enum_monitors  # noqa: F401

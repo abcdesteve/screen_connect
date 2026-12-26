@@ -13,7 +13,6 @@ dependencies = [
     "Pillow>=10.0",
     "pywin32>=306",
     "websockets>=14.0",
-    "windows-capture>=2.0.1",
     "zeroconf>=0.132",
 ]
 
@@ -22,7 +21,7 @@ vdd = ["comtypes>=1.2"]
 
 [tool.setuptools]
 py-modules = ["main", "models", "config", "adb", "tray", "logging_util", "clipboard_sync"]
-packages = ["ui", "ui.pages", "input", "capture", "encode", "stream", "streaming", "transport", "virtual_display", "display"]
+packages = ["ui", "ui.pages", "input", "capture", "streaming", "transport", "virtual_display"]
 
 [project.scripts]
 screenconnect = "main:main"

@@ -113,10 +113,6 @@ impl MfH264Encoder {
         Err(last_err)
     }
 
-    pub fn dimensions(&self) -> (u16, u16) {
-        (self.width, self.height)
-    }
-
     pub fn fps(&self) -> u32 {
         self.fps
     }
