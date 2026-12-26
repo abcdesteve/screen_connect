@@ -13,7 +13,7 @@ from typing import Callable
 
 import numpy as np
 from PySide6.QtCore import Qt, QRect, Signal
-from PySide6.QtGui import QImage, QKeyEvent, QMouseEvent, QPainter, QWheelEvent
+from PySide6.QtGui import QGuiApplication, QImage, QKeyEvent, QMouseEvent, QPainter, QWheelEvent
 from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
@@ -307,19 +307,21 @@ class PhoneMirrorWindow(QWidget):
         self._ws_sender: Callable[[dict], None] | None = None
         self._active_source: str = ""
         self._always_on_top = always_on_top
-        self._last_aspect_portrait: bool | None = None
+        self._last_video_size: tuple[int, int] = (0, 0)
+        self._top_bar_h = 38
+        self._nav_bar_h = 44
 
         self.setWindowTitle("ScreenConnect · 手机镜像")
-        self.resize(420, 860)
+        self.resize(360, 760)
         self._apply_topmost_flag(always_on_top, re_show=False)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
 
-        # ---- top toolbar (title + scrcpy/选应用切换 + Always-On-Top pin button) ----
+        # ---- top toolbar (title + Always-On-Top pin button; protocol switching lives on Home) ----
         top_bar = QWidget(self)
-        top_bar.setFixedHeight(40)
+        top_bar.setFixedHeight(self._top_bar_h)
         top_bar.setStyleSheet("background-color: #1e1e1e; color: #f0f0f0;")
         tl = QHBoxLayout(top_bar)
         tl.setContentsMargins(10, 4, 10, 4)
@@ -328,29 +330,6 @@ class PhoneMirrorWindow(QWidget):
         self._title_lbl = QLabel("手机镜像 · 等待连接", top_bar)
         self._title_lbl.setStyleSheet("font-weight: 600; font-size: 12px;")
         tl.addWidget(self._title_lbl, 1)
-
-        src_style = (
-            "QPushButton { background: #2f2f2f; color: #ddd; border-radius: 5px; "
-            "padding: 0 8px; font-size: 11px; }"
-            "QPushButton:hover { background: #3f3f3f; }"
-            "QPushButton:checked { background: #0078d4; color: #fff; font-weight: 600; }"
-        )
-        self._btn_src_scrcpy = QPushButton("scrcpy", top_bar)
-        self._btn_src_scrcpy.setCheckable(True)
-        self._btn_src_scrcpy.setFixedHeight(26)
-        self._btn_src_scrcpy.setStyleSheet(src_style)
-        self._btn_src_scrcpy.setToolTip("使用 ADB scrcpy 整屏投屏（低延迟免弹窗）")
-        self._btn_src_scrcpy.clicked.connect(lambda: self.source_switch_requested.emit("scrcpy"))
-
-        self._btn_src_cast = QPushButton("选应用投屏", top_bar)
-        self._btn_src_cast.setCheckable(True)
-        self._btn_src_cast.setFixedHeight(26)
-        self._btn_src_cast.setStyleSheet(src_style)
-        self._btn_src_cast.setToolTip("调用安卓原生 MediaProjection（支持选择单个应用或整个屏幕，无线免 ADB）")
-        self._btn_src_cast.clicked.connect(lambda: self.source_switch_requested.emit("android_cast"))
-
-        tl.addWidget(self._btn_src_scrcpy)
-        tl.addWidget(self._btn_src_cast)
 
         self._pin_btn = QPushButton("📌 已置顶" if always_on_top else "置顶", top_bar)
         self._pin_btn.setCheckable(True)
@@ -369,23 +348,26 @@ class PhoneMirrorWindow(QWidget):
         self._canvas.set_input_callback(self.input_activity.emit)
         root.addWidget(self._canvas, 1)
 
-        # ---- bottom permanent Android 3-button navigation bar ----
+        # ---- bottom permanent Android 3-button navigation bar (icons only, no text) ----
         nav_bar = QWidget(self)
-        nav_bar.setFixedHeight(48)
+        nav_bar.setFixedHeight(self._nav_bar_h)
         nav_bar.setStyleSheet("background-color: #181818; border-top: 1px solid #2c2c2c;")
         nl = QHBoxLayout(nav_bar)
-        nl.setContentsMargins(20, 4, 20, 4)
-        nl.setSpacing(24)
+        nl.setContentsMargins(20, 2, 20, 2)
+        nl.setSpacing(28)
 
         btn_style = (
             "QPushButton { background: transparent; color: #e8e8e8; "
-            "font-size: 16px; font-weight: 600; border: none; border-radius: 8px; padding: 4px 16px; }"
+            "font-size: 18px; font-weight: 600; border: none; border-radius: 8px; padding: 2px 18px; }"
             "QPushButton:hover { background: #2c2c2c; }"
             "QPushButton:pressed { background: #404040; }"
         )
-        self._btn_back = QPushButton("◁  返回", nav_bar)
-        self._btn_home = QPushButton("○  主页", nav_bar)
-        self._btn_recents = QPushButton("▢  多任务", nav_bar)
+        self._btn_back = QPushButton("◁", nav_bar)
+        self._btn_back.setToolTip("返回")
+        self._btn_home = QPushButton("○", nav_bar)
+        self._btn_home.setToolTip("主页")
+        self._btn_recents = QPushButton("▢", nav_bar)
+        self._btn_recents.setToolTip("多任务")
         for btn in (self._btn_back, self._btn_home, self._btn_recents):
             btn.setStyleSheet(btn_style)
             btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
@@ -422,8 +404,7 @@ class PhoneMirrorWindow(QWidget):
             self._ws_sender({"t": "vnav", "action": action})
 
     def _update_source_buttons(self) -> None:
-        self._btn_src_scrcpy.setChecked(self._active_source == "scrcpy")
-        self._btn_src_cast.setChecked(self._active_source == "android_cast")
+        pass
 
     def start_mirror(self, serial: str, bitrate_mbps: int = 8,
                      max_fps: int = 60, max_size: int = 1920) -> None:
@@ -457,7 +438,7 @@ class PhoneMirrorWindow(QWidget):
         self._title_lbl.setText("原生投屏 · 等待手机端选择应用或屏幕…")
         self._canvas.set_placeholder(
             "请在安卓手机弹窗中选择「共享单个应用」或「共享整个屏幕」…\n\n"
-            "提示：点击顶部「选应用投屏」可随时重新选择应用，点击「scrcpy」可切换回 ADB 整屏"
+            "提示：可在主界面「设备连接」页随时切换 scrcpy / 安卓应用投屏"
         )
         self._canvas.set_scrcpy(None)
         self._canvas.set_ws_sender(send_json)
@@ -504,6 +485,7 @@ class PhoneMirrorWindow(QWidget):
         if dec is not None:
             dec.stop()
         self._update_source_buttons()
+        self._last_video_size = (0, 0)
         self._canvas.clear_image()
 
     def _on_frame_bg(self, rgb: np.ndarray, w: int, h: int) -> None:
@@ -519,16 +501,30 @@ class PhoneMirrorWindow(QWidget):
         ).copy()
         self._frame_ready.emit(qimg)
 
+    def _fit_window_to_video(self, vw: int, vh: int) -> None:
+        """Resize window to exact phone aspect ratio (+ top/nav chrome) so there are zero black bars."""
+        if vw <= 0 or vh <= 0:
+            return
+        screen = self.screen() or QGuiApplication.primaryScreen()
+        if screen is not None:
+            geo = screen.availableGeometry()
+            avail_w, avail_h = geo.width(), geo.height()
+        else:
+            avail_w, avail_h = 1920, 1040
+        chrome_h = self._top_bar_h + self._nav_bar_h
+        max_canvas_h = max(320, int(avail_h * 0.84) - chrome_h)
+        max_canvas_w = max(240, int(avail_w * (0.45 if vh >= vw else 0.72)))
+        scale = min(max_canvas_w / vw, max_canvas_h / vh, 1.0)
+        canvas_w = max(220, int(round(vw * scale)))
+        canvas_h = max(220, int(round(vh * scale)))
+        self.resize(canvas_w, canvas_h + chrome_h)
+
     def _on_meta_ui(self, name: str, w: int, h: int) -> None:
         prefix = "原生投屏" if self._active_source == "android_cast" else (name or "Android")
         self._title_lbl.setText(f"{prefix} · {w}×{h}")
-        is_portrait = h >= w
-        if self._last_aspect_portrait != is_portrait:
-            self._last_aspect_portrait = is_portrait
-            if is_portrait:
-                self.resize(420, 860)
-            else:
-                self.resize(860, 520)
+        if (w, h) != self._last_video_size and w > 0 and h > 0:
+            self._last_video_size = (w, h)
+            self._fit_window_to_video(w, h)
 
     def _on_error_ui(self, msg: str) -> None:
         self._title_lbl.setText(f"手机镜像错误：{msg[:50]}")

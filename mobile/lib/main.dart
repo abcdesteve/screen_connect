@@ -284,12 +284,18 @@ class Session extends ChangeNotifier with WidgetsBindingObserver {
 
       case 'config':
         _applyStreamParamsFromWire(data);
+        final prevMode = mode;
         final newMode = ConnectMode.normalize(data['mode']?.toString());
-        final modeChanged = newMode != mode;
+        final modeChanged = newMode != prevMode;
         if (modeChanged) {
-          AppLogger.instance.info(_tag, 'mode changed', '$mode -> $newMode');
-          await _onModeTransition(mode, newMode);
+          AppLogger.instance.info(_tag, 'mode changed', '$prevMode -> $newMode');
           mode = newMode;
+          notifyListeners();
+          try {
+            await _onModeTransition(prevMode, newMode);
+          } catch (e) {
+            AppLogger.instance.warn(_tag, 'mode transition warning', '$e');
+          }
         }
         _syncClipboardPoll();
 
@@ -329,33 +335,53 @@ class Session extends ChangeNotifier with WidgetsBindingObserver {
         if (data['down'] == true) {
           final btn = (data['btn'] as num?)?.toInt() ?? 0;
           if (btn == 2) {
-            InputBridge.navAction('back');
+            final ok = await InputBridge.navAction('back');
+            if (!ok) ws.sendJson({'t': 'inject_fallback', 'kind': 'nav', 'action': 'back'});
           } else if (btn == 1) {
-            InputBridge.navAction('home');
+            final ok = await InputBridge.navAction('home');
+            if (!ok) ws.sendJson({'t': 'inject_fallback', 'kind': 'nav', 'action': 'home'});
           } else {
-            InputBridge.press(
-              (data['x'] as num?)?.toDouble() ?? 0.0,
-              (data['y'] as num?)?.toDouble() ?? 0.0,
-            );
+            final x = (data['x'] as num?)?.toDouble() ?? 0.0;
+            final y = (data['y'] as num?)?.toDouble() ?? 0.0;
+            final ok = await InputBridge.press(x, y);
+            if (!ok) ws.sendJson({'t': 'inject_fallback', 'kind': 'tap', 'x': x, 'y': y});
           }
         }
 
       case 'vlongpress':
-        InputBridge.longPress(
-          (data['x'] as num?)?.toDouble() ?? 0.0,
-          (data['y'] as num?)?.toDouble() ?? 0.0,
-          durationMs: (data['durationMs'] as num?)?.toInt() ?? 600,
-        );
+        final x = (data['x'] as num?)?.toDouble() ?? 0.0;
+        final y = (data['y'] as num?)?.toDouble() ?? 0.0;
+        final dur = (data['durationMs'] as num?)?.toInt() ?? 600;
+        final ok = await InputBridge.longPress(x, y, durationMs: dur);
+        if (!ok) {
+          ws.sendJson({'t': 'inject_fallback', 'kind': 'longpress', 'x': x, 'y': y, 'durationMs': dur});
+        }
 
       case 'vdrag':
-        InputBridge.drag(
-          (data['x0'] as num?)?.toDouble() ?? 0.0,
-          (data['y0'] as num?)?.toDouble() ?? 0.0,
-          (data['x1'] as num?)?.toDouble() ?? 0.0,
-          (data['y1'] as num?)?.toDouble() ?? 0.0,
+        final x0 = (data['x0'] as num?)?.toDouble() ?? 0.0;
+        final y0 = (data['y0'] as num?)?.toDouble() ?? 0.0;
+        final x1 = (data['x1'] as num?)?.toDouble() ?? 0.0;
+        final y1 = (data['y1'] as num?)?.toDouble() ?? 0.0;
+        final dur = (data['durationMs'] as num?)?.toInt() ?? 160;
+        final ok = await InputBridge.drag(
+          x0,
+          y0,
+          x1,
+          y1,
           points: data['points'] as List<dynamic>?,
-          durationMs: (data['durationMs'] as num?)?.toInt() ?? 160,
+          durationMs: dur,
         );
+        if (!ok) {
+          ws.sendJson({
+            't': 'inject_fallback',
+            'kind': 'drag',
+            'x0': x0,
+            'y0': y0,
+            'x1': x1,
+            'y1': y1,
+            'durationMs': dur,
+          });
+        }
 
       case 'vwheel':
         if (data.containsKey('x') && data.containsKey('y')) {
@@ -372,7 +398,8 @@ class Session extends ChangeNotifier with WidgetsBindingObserver {
       case 'vnav':
         final action = data['action']?.toString() ?? '';
         if (action.isNotEmpty) {
-          InputBridge.navAction(action);
+          final ok = await InputBridge.navAction(action);
+          if (!ok) ws.sendJson({'t': 'inject_fallback', 'kind': 'nav', 'action': action});
         }
 
       case 'phone_cast':

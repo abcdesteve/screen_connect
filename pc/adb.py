@@ -151,7 +151,7 @@ class _AdbShellKeyPipe:
         self._serial: str = ""
         self._proc: subprocess.Popen | None = None
 
-    def send_keycode(self, serial: str, keycode: int) -> bool:
+    def send_shell(self, serial: str, cmd_line: str) -> bool:
         exe = find_adb()
         if not exe or not serial:
             return False
@@ -170,18 +170,21 @@ class _AdbShellKeyPipe:
                     )
                     self._serial = serial
                 except Exception as exc:
-                    log.debug("adb shell key pipe open failed: %s", exc)
+                    log.debug("adb shell pipe open failed: %s", exc)
                     self._proc = None
                     return False
             try:
                 assert self._proc.stdin is not None
-                self._proc.stdin.write(f"input keyevent {int(keycode)}\n")
+                self._proc.stdin.write(cmd_line.rstrip("\n") + "\n")
                 self._proc.stdin.flush()
                 return True
             except Exception as exc:
-                log.debug("adb shell key pipe write failed: %s", exc)
+                log.debug("adb shell pipe write failed: %s", exc)
                 self._close_locked()
                 return False
+
+    def send_keycode(self, serial: str, keycode: int) -> bool:
+        return self.send_shell(serial, f"input keyevent {int(keycode)}")
 
     def _close_locked(self) -> None:
         proc, self._proc = self._proc, None
@@ -199,6 +202,19 @@ _KEY_PIPE = _AdbShellKeyPipe()
 def inject_android_keycode(serial: str, keycode: int) -> bool:
     """Inject a real hardware KeyEvent into Android (drives native Android IME!)."""
     return _KEY_PIPE.send_keycode(serial, keycode)
+
+
+def inject_android_tap(serial: str, x: int, y: int) -> bool:
+    """Inject an ADB `input tap` fallback when AccessibilityService is temporarily unbound."""
+    return _KEY_PIPE.send_shell(serial, f"input tap {int(x)} {int(y)}")
+
+
+def inject_android_swipe(serial: str, x0: int, y0: int, x1: int, y1: int, duration_ms: int = 180) -> bool:
+    """Inject an ADB `input swipe` fallback (drag / long-press) over the persistent shell pipe."""
+    dur = max(60, min(2000, int(duration_ms)))
+    return _KEY_PIPE.send_shell(
+        serial, f"input swipe {int(x0)} {int(y0)} {int(x1)} {int(y1)} {dur}"
+    )
 
 
 def get_device_resolution(serial: str) -> tuple[int, int] | None:

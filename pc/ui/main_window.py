@@ -157,6 +157,7 @@ class MainWindow(FluentWindow):
         self.host.phone_frame_received.connect(self._phone_win.feed_android_cast_frame)
         self.host.phone_cast_state.connect(self._phone_win.on_android_cast_state)
         self.host.phone_cast_requested.connect(self._on_phone_source_switch)
+        self.host.inject_fallback.connect(self.share.handle_inject_fallback)
 
         # Periodic USB/ADB poll
         self._usb_timer = QTimer(self)
@@ -531,8 +532,8 @@ class MainWindow(FluentWindow):
     def on_settings_applied(self) -> None:
         self._refresh_protocol_badge()
         self.conn_page.load_protocol_settings(self.settings)
-        self.conn_page.refresh_backend_status()
         self.settings_page.load_from_settings(self.settings)
+        self.settings_page.refresh_backend_status()
         if self._mode == Mode.PHONE_MIRROR:
             self._phone_win._on_pin_toggled(self.settings.phone_mirror_always_on_top)
         if self._mode == Mode.SHARE:

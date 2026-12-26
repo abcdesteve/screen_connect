@@ -1,5 +1,6 @@
 package com.screenconnect.client
 
+import android.accessibilityservice.AccessibilityServiceInfo
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
@@ -12,6 +13,8 @@ import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import android.util.Log
+import android.view.accessibility.AccessibilityManager
+import android.view.inputmethod.InputMethodManager
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.EventChannel
@@ -350,14 +353,32 @@ class MainActivity : FlutterActivity() {
         Log.i("SC", "configureFlutterEngine complete: all channels registered")
     }
 
-    private fun checkSharePermissions(): Map<String, Boolean> = mapOf(
-        "accessibility" to AccessibilityServiceHelper.isEnabled(this),
-        "accessibilityBound" to (AccessibilityServiceHelper.service != null),
-        "overlay" to Settings.canDrawOverlays(this),
-        "imeEnabled" to (Settings.Secure.getString(
-            contentResolver, Settings.Secure.ENABLED_INPUT_METHODS
-        )?.contains("com.screenconnect.client") == true),
-    )
+    private fun checkSharePermissions(): Map<String, Boolean> {
+        val a11yViaAm = runCatching {
+            val am = getSystemService(Context.ACCESSIBILITY_SERVICE) as? AccessibilityManager
+            am?.getEnabledAccessibilityServiceList(AccessibilityServiceInfo.FEEDBACK_ALL_MASK)
+                ?.any { it.resolveInfo?.serviceInfo?.packageName == packageName } == true
+        }.getOrDefault(false)
+        val a11yBound = AccessibilityServiceHelper.service != null
+        val a11yEnabled = a11yBound || a11yViaAm || runCatching {
+            AccessibilityServiceHelper.isEnabled(this)
+        }.getOrDefault(false)
+        val overlay = runCatching { Settings.canDrawOverlays(this) }.getOrDefault(false)
+        val imeEnabled = runCatching {
+            val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+            imm?.enabledInputMethodList?.any { it.packageName == packageName } == true
+        }.getOrDefault(false)
+        Log.i(
+            "SC.Perm",
+            "checkSharePermissions: a11y=$a11yEnabled (bound=$a11yBound am=$a11yViaAm) overlay=$overlay ime=$imeEnabled",
+        )
+        return mapOf(
+            "accessibility" to a11yEnabled,
+            "accessibilityBound" to a11yBound,
+            "overlay" to overlay,
+            "imeEnabled" to imeEnabled,
+        )
+    }
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)

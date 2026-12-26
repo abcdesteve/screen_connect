@@ -125,19 +125,30 @@ class _ConnectionScreenState extends State<ConnectionScreen>
       a11yBound = r['accessibilityBound'] == true;
       overlay = r['overlay'] == true;
       imeEnabled = r['imeEnabled'] == true;
-    } catch (_) {}
+      AppLogger.instance.info(
+        'PERM',
+        'checked',
+        'a11y=$a11yEnabled bound=$a11yBound overlay=$overlay ime=$imeEnabled',
+      );
+    } catch (e) {
+      AppLogger.instance.warn('PERM', 'checkPermissions failed', '$e');
+    }
 
-    _permState['accessibility'] = a11yEnabled && a11yBound;
+    _permState['accessibility'] = a11yEnabled;
     _permState['overlay'] = overlay;
     _permState['imeEnabled'] = imeEnabled;
 
     final missing = <({String title, String impact, VoidCallback open})>[];
-    if (!(a11yEnabled && a11yBound)) {
+    if (!a11yEnabled) {
       missing.add((
-        title: a11yEnabled && !a11yBound
-            ? '无障碍服务（已开启但未绑定，请重新开关）'
-            : '无障碍服务',
+        title: '无障碍服务',
         impact: '鼠标虚拟光标、点击/长按/拖拽/滚轮操控安卓、右键返回及输入框焦点检测不可用',
+        open: InputBridge.openAccessibility,
+      ));
+    } else if (!a11yBound) {
+      missing.add((
+        title: '无障碍服务（已开启但未绑定，请重新开关）',
+        impact: '系统尚未绑定服务，请关闭再重新开启 ScreenConnect 无障碍',
         open: InputBridge.openAccessibility,
       ));
     }
@@ -361,7 +372,11 @@ class _ConnectionScreenState extends State<ConnectionScreen>
                   onDisconnect: () => session.disconnect(),
                 ),
               const SizedBox(height: 12),
-              const _ModeCard(),
+              _ModeCard(
+                currentMode: session.mode,
+                connected: session.connected,
+                phoneCastRunning: session.phoneCastRunning,
+              ),
               if (session.mode == ConnectMode.share &&
                   _shareUnavailable.isNotEmpty) ...[
                 const SizedBox(height: 12),
@@ -474,7 +489,15 @@ class _ConnectedBanner extends StatelessWidget {
 }
 
 class _ModeCard extends StatelessWidget {
-  const _ModeCard();
+  const _ModeCard({
+    required this.currentMode,
+    required this.connected,
+    required this.phoneCastRunning,
+  });
+
+  final String currentMode;
+  final bool connected;
+  final bool phoneCastRunning;
 
   static const _modes = [
     (ConnectMode.closed, '关闭', Icons.power_settings_new),
@@ -486,7 +509,7 @@ class _ModeCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final current = session.mode;
+    final current = currentMode;
     return Card(
       elevation: 0,
       shape: RoundedRectangleBorder(
@@ -502,7 +525,7 @@ class _ModeCard extends StatelessWidget {
                 style: Theme.of(context).textTheme.titleMedium),
             const SizedBox(height: 4),
             Text(
-              session.connected
+              connected
                   ? '选择模式立即同步到 PC；旋转屏幕将自动同步拓展/共享虚拟屏'
                   : '请先通过 USB 或 WiFi 连接 PC',
               style: Theme.of(context).textTheme.bodySmall,
@@ -521,7 +544,7 @@ class _ModeCard extends StatelessWidget {
                 ],
                 selected: {current},
                 showSelectedIcon: false,
-                onSelectionChanged: session.connected
+                onSelectionChanged: connected
                     ? (s) {
                         final target = s.first;
                         AppLogger.instance.info('UI', 'request mode', target);
@@ -530,7 +553,7 @@ class _ModeCard extends StatelessWidget {
                     : null,
               ),
             ),
-            if (session.connected && current == ConnectMode.phoneMirror) ...[
+            if (connected && current == ConnectMode.phoneMirror) ...[
               const SizedBox(height: 12),
               Wrap(
                 spacing: 8,
@@ -540,7 +563,7 @@ class _ModeCard extends StatelessWidget {
                   FilledButton.tonalIcon(
                     onPressed: () => session.triggerNativeAppCast(),
                     icon: const Icon(Icons.apps, size: 18),
-                    label: Text(session.phoneCastRunning ? '重新选择投屏应用' : '选择应用 / 原生投屏'),
+                    label: Text(phoneCastRunning ? '重新选择投屏应用' : '选择应用 / 原生投屏'),
                   ),
                   OutlinedButton.icon(
                     onPressed: () async {

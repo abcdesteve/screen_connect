@@ -10,7 +10,7 @@ import logging
 import threading
 import time
 
-from adb import inject_android_keycode
+from adb import inject_android_keycode, inject_android_swipe, inject_android_tap
 from models import ImeMode
 from virtual_display import VirtualDisplaySession
 from .share_window_tracker import ShareWindowTracker
@@ -83,6 +83,7 @@ class ShareController:
         self._down_time: float = 0.0
         self._dragging = False
         self._drag_points: list[list[float]] = []
+        self._last_hook_btn_ts: float = 0.0
         self._last_rect_refresh = 0.0
         self._poll_stop = threading.Event()
         self._poll_thread: threading.Thread | None = None
@@ -159,13 +160,15 @@ class ShareController:
             self._on_ime_proxy_toggle(False, "")
 
     def _start_cursor_poller(self) -> None:
-        """60Hz GetCursorPos safety poller so cursor crossover works reliably even
-        on mixed-DPI setups or when Windows temporarily suppresses WH_MOUSE_LL."""
+        """60Hz GetCursorPos + GetAsyncKeyState safety poller so cursor crossover,
+        clicks, and drags work reliably even if Windows suppresses WH_MOUSE_LL."""
         self._stop_cursor_poller()
         self._poll_stop.clear()
 
         def _poll() -> None:
             last_pt = (-99999, -99999)
+            last_l = False
+            last_r = False
             pt = _POINT()
             while not self._poll_stop.wait(0.016):
                 if self._vdd is None:
@@ -175,6 +178,18 @@ class ShareController:
                     if cur != last_pt:
                         last_pt = cur
                         self.on_mouse("move", cur[0], cur[1], 0)
+                    l_now = bool(user32.GetAsyncKeyState(0x01) & 0x8000)
+                    r_now = bool(user32.GetAsyncKeyState(0x02) & 0x8000)
+                    # Only synthesize button transitions if WH_MOUSE_LL hasn't delivered one recently
+                    hook_idle = (time.monotonic() - self._last_hook_btn_ts) > 0.08
+                    if l_now != last_l:
+                        last_l = l_now
+                        if hook_idle:
+                            self._on_mouse_internal("ldown" if l_now else "lup", cur[0], cur[1], 0)
+                    if r_now != last_r:
+                        last_r = r_now
+                        if hook_idle and r_now:
+                            self._on_mouse_internal("rdown", cur[0], cur[1], 0)
 
         self._poll_thread = threading.Thread(
             target=_poll, daemon=True, name="share-cursor-poll"
@@ -222,8 +237,42 @@ class ShareController:
     def on_share_window_input(self, data: dict) -> None:
         self._tracker.handle_android_input(data)
 
+    def handle_inject_fallback(self, data: dict) -> None:
+        """ADB shell fallback when Android's AccessibilityService is temporarily unbound."""
+        serial = self._get_adb_serial() if self._get_adb_serial else None
+        if not serial:
+            return
+        tw = self._tablet_w or self._vdd_rect[2] or 1080
+        th = self._tablet_h or self._vdd_rect[3] or 1920
+        kind = str(data.get("kind", ""))
+        if kind == "tap":
+            px = int(max(0.0, min(1.0, float(data.get("x", 0.0)))) * (tw - 1))
+            py = int(max(0.0, min(1.0, float(data.get("y", 0.0)))) * (th - 1))
+            inject_android_tap(serial, px, py)
+        elif kind == "longpress":
+            px = int(max(0.0, min(1.0, float(data.get("x", 0.0)))) * (tw - 1))
+            py = int(max(0.0, min(1.0, float(data.get("y", 0.0)))) * (th - 1))
+            dur = int(data.get("durationMs", 600))
+            inject_android_swipe(serial, px, py, px, py, dur)
+        elif kind == "drag":
+            x0 = int(max(0.0, min(1.0, float(data.get("x0", 0.0)))) * (tw - 1))
+            y0 = int(max(0.0, min(1.0, float(data.get("y0", 0.0)))) * (th - 1))
+            x1 = int(max(0.0, min(1.0, float(data.get("x1", 0.0)))) * (tw - 1))
+            y1 = int(max(0.0, min(1.0, float(data.get("y1", 0.0)))) * (th - 1))
+            dur = int(data.get("durationMs", 200))
+            inject_android_swipe(serial, x0, y0, x1, y1, dur)
+        elif kind == "nav":
+            kc = {"back": 4, "home": 3, "recents": 187}.get(str(data.get("action", "")))
+            if kc is not None:
+                inject_android_keycode(serial, kc)
+
     # ---- PC mouse / keyboard routing ----------------------------------------
     def on_mouse(self, name: str, x: float, y: float, delta: int = 0) -> None:
+        if name in ("ldown", "lup", "rdown", "rup", "mdown", "mup"):
+            self._last_hook_btn_ts = time.monotonic()
+        self._on_mouse_internal(name, x, y, delta)
+
+    def _on_mouse_internal(self, name: str, x: float, y: float, delta: int = 0) -> None:
         with self._mouse_lock:
             self._on_mouse_locked(name, x, y, delta)
 

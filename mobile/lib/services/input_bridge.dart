@@ -227,25 +227,27 @@ class InputBridge {
 
   static Future<void> hideOverlay() => _invoke(_injectChannel, 'hideCursor');
 
-  static Future<void> press(double x, double y) async {
-    final ok = await _invoke(_injectChannel, 'tap', {'x': x, 'y': y});
-    if (ok == false) {
-      _warnInjectOnce('点击未生效：无障碍服务未绑定，请关闭再重新开启 ScreenConnect 无障碍服务');
+  static Future<bool> press(double x, double y) async {
+    final ok = await _invoke(_injectChannel, 'tap', {'x': x, 'y': y}) == true;
+    if (!ok) {
+      _warnInjectOnce('点击未通过无障碍生效（已尝试 ADB 回退；无线模式请重新开关无障碍）');
     }
+    return ok;
   }
 
-  static Future<void> longPress(double x, double y, {int durationMs = 600}) async {
+  static Future<bool> longPress(double x, double y, {int durationMs = 600}) async {
     final ok = await _invoke(_injectChannel, 'longPress', {
       'x': x,
       'y': y,
       'durationMs': durationMs,
-    });
-    if (ok == false) {
-      _warnInjectOnce('长按未生效：无障碍服务未绑定，请关闭再重新开启 ScreenConnect 无障碍服务');
+    }) == true;
+    if (!ok) {
+      _warnInjectOnce('长按未通过无障碍生效（已尝试 ADB 回退；无线模式请重新开关无障碍）');
     }
+    return ok;
   }
 
-  static Future<void> drag(
+  static Future<bool> drag(
     double x0,
     double y0,
     double x1,
@@ -260,10 +262,11 @@ class InputBridge {
       'y1': y1,
       'durationMs': durationMs,
       if (points != null && points.length >= 2) 'points': points,
-    });
-    if (ok == false) {
-      _warnInjectOnce('拖拽未生效：无障碍服务未绑定，请关闭再重新开启 ScreenConnect 无障碍服务');
+    }) == true;
+    if (!ok) {
+      _warnInjectOnce('拖拽未通过无障碍生效（已尝试 ADB 回退；无线模式请重新开关无障碍）');
     }
+    return ok;
   }
 
   static Future<void> scroll(int dy) =>
@@ -272,8 +275,9 @@ class InputBridge {
   static Future<void> scrollAt(double x, double y, double dx, double dy) =>
       _invoke(_injectChannel, 'scrollAt', {'x': x, 'y': y, 'dx': dx, 'dy': dy});
 
-  static Future<void> navAction(String action) =>
-      _invoke(_injectChannel, 'nav', {'action': action});
+  static Future<bool> navAction(String action) async {
+    return await _invoke(_injectChannel, 'nav', {'action': action}) == true;
+  }
 
   // ---- Native Android Phone Cast (MediaProjection: Single-App / Full-Screen) ----
   static void bindPhoneCastFrames(void Function(Uint8List pkt) onFrame) {

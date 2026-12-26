@@ -41,6 +41,7 @@ class WsServer(QObject):
     phone_frame_received = Signal(int, int, int, bytes)  # (flags, w, h, annex_b_bytes)
     phone_cast_state = Signal(dict)        # {state, w, h, msg, ...}
     phone_cast_requested = Signal(str)     # "scrcpy" | "android_cast"
+    inject_fallback = Signal(dict)         # ADB touch/nav fallback when A11y unbound
 
     def __init__(self, port: int = 8765) -> None:
         super().__init__()
@@ -159,6 +160,8 @@ class WsServer(QObject):
             src = str(data.get("source", "")).strip()
             if src in ("scrcpy", "android_cast", "auto"):
                 self.phone_cast_requested.emit(src)
+        elif t == "inject_fallback":
+            self.inject_fallback.emit(data)
         elif t == "pong":
             pass
         else:

@@ -32,9 +32,9 @@ def _cursor_pos(fallback_x: int, fallback_y: int) -> tuple[int, int]:
 
 EVENT_MOVE = "move"
 EVENT_NAMES = {
-    ("down", "left"): "ldown", ("up", "left"): "lup",
-    ("down", "right"): "rdown", ("up", "right"): "rup",
-    ("down", "middle"): "mdown", ("up", "middle"): "mup",
+    ("down", "left"): "ldown", ("double", "left"): "ldown", ("up", "left"): "lup",
+    ("down", "right"): "rdown", ("double", "right"): "rdown", ("up", "right"): "rup",
+    ("down", "middle"): "mdown", ("double", "middle"): "mdown", ("up", "middle"): "mup",
 }
 
 
