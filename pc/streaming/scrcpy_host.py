@@ -9,6 +9,7 @@ regardless of whether Android uses gesture navigation or 3-button nav!
 from __future__ import annotations
 
 import logging
+import re
 import socket
 import struct
 import subprocess
@@ -20,7 +21,7 @@ from typing import Callable
 import av
 import numpy as np
 
-from adb import find_adb, push_file, remove_forward, setup_forward
+from adb import find_adb, push_file, remove_forward, run_adb, setup_forward
 
 log = logging.getLogger("screenconnect.streaming.scrcpy")
 
@@ -43,6 +44,8 @@ TYPE_INJECT_TOUCH_EVENT = 2
 TYPE_INJECT_SCROLL_EVENT = 3
 TYPE_BACK_OR_SCREEN_ON = 4
 TYPE_SET_CLIPBOARD = 9
+TYPE_START_APP = 16
+TYPE_RESIZE_DISPLAY = 21
 
 ACTION_DOWN = 0
 ACTION_UP = 1
@@ -68,8 +71,54 @@ def _detect_scrcpy_jar_version(jar_path: Path) -> str:
     return SCRCPY_VERSION
 
 
+def list_android_apps(serial: str) -> list[tuple[str, str, bool]]:
+    """List launchable Android apps via `scrcpy-server list_apps=true`.
+
+    Returns `[(label, package, is_user_app), ...]` sorted with user apps first.
+    Falls back to `adb shell pm list packages -3` if scrcpy list_apps fails.
+    """
+    apps: list[tuple[str, str, bool]] = []
+    if SCRCPY_SERVER_LOCAL.exists() and push_file(serial, str(SCRCPY_SERVER_LOCAL), SCRCPY_SERVER_REMOTE):
+        ver = _detect_scrcpy_jar_version(SCRCPY_SERVER_LOCAL)
+        r = run_adb(
+            [
+                "shell",
+                f"CLASSPATH={SCRCPY_SERVER_REMOTE}",
+                "app_process", "/", "com.genymobile.scrcpy.Server", ver,
+                "list_apps=true",
+                "cleanup=false",
+            ],
+            serial=serial,
+            timeout=15.0,
+        )
+        if r and r.stdout:
+            # scrcpy output format:
+            #  * App Name                       com.example.pkg  (user app)
+            #  - System App                     com.android.settings
+            pat = re.compile(r"^\s*([*-])\s+(.+?)\s{2,}([A-Za-z0-9_.]+)\s*$")
+            for line in r.stdout.splitlines():
+                m = pat.match(line)
+                if m:
+                    is_user = m.group(1) == "*"
+                    label = m.group(2).strip()
+                    pkg = m.group(3).strip()
+                    if pkg:
+                        apps.append((label or pkg, pkg, is_user))
+    if not apps:
+        r = run_adb(["shell", "pm", "list", "packages", "-3"], serial=serial, timeout=10.0)
+        if r and r.stdout:
+            for line in r.stdout.splitlines():
+                line = line.strip()
+                if line.startswith("package:"):
+                    pkg = line[len("package:"):].strip()
+                    if pkg:
+                        apps.append((pkg, pkg, True))
+    apps.sort(key=lambda item: (0 if item[2] else 1, item[0].lower()))
+    return apps
+
+
 class ScrcpyHost:
-    """Manages one scrcpy-server streaming session for Phone Mirror mode."""
+    """Manages one scrcpy-server streaming session for Phone Mirror or App Continuity."""
 
     def __init__(
         self,
@@ -81,6 +130,9 @@ class ScrcpyHost:
         max_fps: int = 60,
         max_size: int = 1920,
         local_port: int = 27183,
+        new_display: str = "",
+        start_app: str = "",
+        app_title: str = "",
     ) -> None:
         self._serial = serial
         self._on_frame = on_frame
@@ -90,6 +142,9 @@ class ScrcpyHost:
         self._max_fps = max(10, min(120, max_fps))
         self._max_size = max(720, max_size)
         self._local_port = local_port
+        self._new_display = new_display.strip()
+        self._start_app = start_app.strip()
+        self._app_title = app_title.strip()
 
         self._stop = threading.Event()
         self._proc: subprocess.Popen | None = None
@@ -158,6 +213,36 @@ class ScrcpyHost:
         raw = text.encode("utf-8")
         pkt = struct.pack(">BI", TYPE_INJECT_TEXT, len(raw)) + raw
         self._send_ctrl(pkt)
+
+    def send_start_app(self, app_name: str, force_restart: bool = True) -> None:
+        """Launch an app on this scrcpy display via `TYPE_START_APP` (16).
+
+        Prefixing `+` tells scrcpy-server to force-relaunch the app onto the
+        virtual display so it picks up the virtual display's DPI/orientation.
+        """
+        pkg = app_name.strip()
+        if not pkg:
+            return
+        if force_restart and not pkg.startswith(("+", "?")):
+            pkg = "+" + pkg
+        raw = pkg.encode("utf-8")[:255]
+        pkt = struct.pack(">BB", TYPE_START_APP, len(raw)) + raw
+        self._send_ctrl(pkt)
+        log.info("scrcpy TYPE_START_APP sent: %s", pkg)
+
+    def send_resize_display(self, width: int, height: int) -> None:
+        """Dynamically resize the Android Virtual Display via `TYPE_RESIZE_DISPLAY` (21).
+
+        Requires a `new_display` session; Android's VirtualDisplay.resize() triggers
+        live onConfigurationChanged so resizable/tablet apps reflow without restarting!
+        """
+        if not self._new_display:
+            return
+        w = max(320, min(3840, (int(width) // 8) * 8))
+        h = max(320, min(3840, (int(height) // 8) * 8))
+        pkt = struct.pack(">BHH", TYPE_RESIZE_DISPLAY, w, h)
+        self._send_ctrl(pkt)
+        log.info("scrcpy TYPE_RESIZE_DISPLAY sent: %dx%d", w, h)
 
     def send_touch(self, action: int, nx: float, ny: float,
                    buttons: int = 1) -> None:
@@ -241,7 +326,17 @@ class ScrcpyHost:
                 "send_stream_meta=true",
                 "send_frame_meta=true",
             ]
-            log.info("Starting scrcpy-server v%s on %s", ver, self._serial)
+            if self._new_display:
+                cmd.extend([
+                    f"new_display={self._new_display}",
+                    "vd_destroy_content=true",
+                    "vd_system_decorations=true",
+                    "display_ime_policy=local",
+                ])
+            log.info(
+                "Starting scrcpy-server v%s on %s (new_display=%r, start_app=%r)",
+                ver, self._serial, self._new_display, self._start_app,
+            )
             self._proc = subprocess.Popen(
                 cmd,
                 stdout=subprocess.PIPE,
@@ -266,11 +361,15 @@ class ScrcpyHost:
             #   - 4 bytes codec_id (writeVideoHeader: 'h264' / 'h265' / 'av1')
             # Dimensions arrive in 12-byte PACKET_FLAG_SESSION packets (bit 63 set).
             name_raw = self._recv_exact(self._video_sock, 64)
-            self.device_name = name_raw.split(b"\x00", 1)[0].decode("utf-8", errors="replace")
+            self.device_name = self._app_title or name_raw.split(b"\x00", 1)[0].decode("utf-8", errors="replace")
             (codec_id,) = struct.unpack(">I", self._recv_exact(self._video_sock, 4))
             codec_name = "hevc" if codec_id == 0x68323635 else "h264"
             log.info("scrcpy connected: device=%r codec=%s (0x%08x)",
                      self.device_name, codec_name, codec_id)
+
+            # In App Continuity mode, launch the requested app directly onto the new virtual display!
+            if self._start_app:
+                self.send_start_app(self._start_app, force_restart=False)
 
             ctx = av.CodecContext.create(codec_name, "r")
             ctx.thread_type = "SLICE"

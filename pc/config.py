@@ -39,12 +39,22 @@ class Settings:
     moonlight_password: str = "screenconnect123"
     moonlight_app_name: str = "Desktop"
 
-    # ---- Phone Mirror (scrcpy + Android native MediaProjection) settings ----
-    phone_mirror_source: str = "auto"             # "auto" | "scrcpy" | "android_cast"
+    # ---- Phone Mirror (scrcpy + Android native MediaProjection + App Continuity) ----
+    phone_mirror_source: str = "auto"             # "auto" | "scrcpy" | "android_cast" | "app_cast"
     phone_mirror_bitrate_mbps: int = 8
     phone_mirror_max_fps: int = 60
     phone_mirror_max_size: int = 1920
     phone_mirror_always_on_top: bool = True
+
+    # ---- Single-App Continuity (Android Virtual Display via scrcpy new_display) ----
+    app_cast_package: str = ""                    # target package (empty = virtual desktop launcher)
+    app_cast_label: str = ""                      # display name for UI
+    app_cast_tablet_mode: bool = False            # independent toggle: custom aspect / tablet sw600dp
+    app_cast_preset: str = "tablet_16_9"          # tablet_16_9 | tablet_16_10 | tablet_4_3 | phone_9_16 | custom
+    app_cast_custom_w: int = 1920
+    app_cast_custom_h: int = 1080
+    app_cast_custom_dpi: int = 240
+    app_cast_force_relaunch: bool = True          # '+' prefix so app adopts new display density/orientation
 
     # ---- Share Mode & IME settings ----
     ime_mode: str = ImeMode.ANDROID.value         # "android" | "windows"

@@ -197,6 +197,62 @@ class SettingsPage(QWidget):
         pm_row.addWidget(self.pm_top_switch)
         sl.addLayout(pm_row)
 
+        # ---- Single-App Continuity: Independent Tablet / Custom-Aspect Toggle ----
+        sl.addWidget(StrongBodyLabel("应用流转（独立虚拟屏 · 不占手机屏幕）", misc_card))
+
+        ac_toggle_row = QHBoxLayout()
+        ac_toggle_row.addWidget(BodyLabel("启用平板适配 / 跟随 PC 窗口比例（实验性）", misc_card))
+        self.ac_tablet_switch = SwitchButton(misc_card)
+        self.ac_tablet_switch.checkedChanged.connect(lambda _: self._sync_app_cast_ui())
+        ac_toggle_row.addWidget(self.ac_tablet_switch)
+        ac_toggle_row.addStretch(1)
+        sl.addLayout(ac_toggle_row)
+
+        ac_warn = BodyLabel(
+            "开启后：拖动 PC 投屏窗口边缘可实时动态调整安卓虚拟屏比例与横竖屏布局，"
+            "满足 sw≥600dp 时自动触发平板/折叠屏双栏适配（关闭则固定手机竖屏比例，避免个别 App 显示异常）。",
+            misc_card,
+        )
+        ac_warn.setWordWrap(True)
+        sl.addWidget(ac_warn)
+
+        self.ac_preset_combo = ComboBox(misc_card)
+        self.ac_preset_combo.addItem("平板横屏 16:9（1920×1080 / 240 DPI · sw720dp）", userData="tablet_16_9")
+        self.ac_preset_combo.addItem("平板横屏 16:10（1920×1200 / 240 DPI · sw800dp）", userData="tablet_16_10")
+        self.ac_preset_combo.addItem("平板横屏 4:3（1600×1200 / 240 DPI · sw800dp）", userData="tablet_4_3")
+        self.ac_preset_combo.addItem("手机竖屏 9:16（1080×1920 / 420 DPI · sw411dp）", userData="phone_9_16")
+        self.ac_preset_combo.addItem("自定义分辨率与 DPI", userData="custom")
+        self.ac_preset_combo.currentIndexChanged.connect(lambda _: self._sync_app_cast_ui())
+        sl.addWidget(self.ac_preset_combo)
+
+        ac_dim_row = QHBoxLayout()
+        self.ac_w_spin = CompactSpinBox(misc_card)
+        self.ac_w_spin.setRange(480, 2560)
+        self.ac_h_spin = CompactSpinBox(misc_card)
+        self.ac_h_spin.setRange(480, 2560)
+        self.ac_dpi_spin = CompactSpinBox(misc_card)
+        self.ac_dpi_spin.setRange(120, 640)
+        for sp in (self.ac_w_spin, self.ac_h_spin, self.ac_dpi_spin):
+            sp.valueChanged.connect(lambda _: self._update_ac_sw_hint())
+        ac_dim_row.addWidget(BodyLabel("宽:", misc_card))
+        ac_dim_row.addWidget(self.ac_w_spin)
+        ac_dim_row.addWidget(BodyLabel("高:", misc_card))
+        ac_dim_row.addWidget(self.ac_h_spin)
+        ac_dim_row.addWidget(BodyLabel("DPI:", misc_card))
+        ac_dim_row.addWidget(self.ac_dpi_spin)
+        ac_dim_row.addStretch(1)
+        sl.addLayout(ac_dim_row)
+
+        self.ac_sw_hint = BodyLabel("", misc_card)
+        sl.addWidget(self.ac_sw_hint)
+
+        ac_relaunch_row = QHBoxLayout()
+        ac_relaunch_row.addWidget(BodyLabel("流转时重载应用以生效新比例/平板布局 (+)", misc_card))
+        self.ac_relaunch_switch = SwitchButton(misc_card)
+        ac_relaunch_row.addWidget(self.ac_relaunch_switch)
+        ac_relaunch_row.addStretch(1)
+        sl.addLayout(ac_relaunch_row)
+
         sl.addWidget(BodyLabel("拓展虚拟屏默认分辨率（未读取到安卓尺寸时使用 · 运行中锁定）", misc_card))
         res_row = QHBoxLayout()
         self.extend_w_spin = CompactSpinBox(misc_card)
@@ -250,6 +306,12 @@ class SettingsPage(QWidget):
         self._select_combo_data(self.ime_combo, s.ime_mode)
         self.pm_bitrate_spin.setValue(s.phone_mirror_bitrate_mbps)
         self.pm_top_switch.setChecked(s.phone_mirror_always_on_top)
+        self.ac_tablet_switch.setChecked(s.app_cast_tablet_mode)
+        self._select_combo_data(self.ac_preset_combo, s.app_cast_preset)
+        self.ac_w_spin.setValue(s.app_cast_custom_w)
+        self.ac_h_spin.setValue(s.app_cast_custom_h)
+        self.ac_dpi_spin.setValue(s.app_cast_custom_dpi)
+        self.ac_relaunch_switch.setChecked(s.app_cast_force_relaunch)
         self.extend_w_spin.setValue(s.extend_w)
         self.extend_h_spin.setValue(s.extend_h)
         self.extend_hz_spin.setValue(s.extend_hz)
@@ -293,9 +355,35 @@ class SettingsPage(QWidget):
         self.rdp_user_edit.setEnabled(not locked)
         self.rdp_pass_edit.setEnabled(not locked)
         self.pm_bitrate_spin.setEnabled(not locked)
+        self.ac_tablet_switch.setEnabled(not locked)
         self.extend_w_spin.setEnabled(not locked)
         self.extend_h_spin.setEnabled(not locked)
         self.extend_hz_spin.setEnabled(not locked)
+        self._sync_app_cast_ui()
+
+    def _sync_app_cast_ui(self) -> None:
+        enabled = self.ac_tablet_switch.isChecked() and (not self._running_locked)
+        self.ac_preset_combo.setEnabled(enabled)
+        is_custom = (self.ac_preset_combo.currentData() == "custom")
+        for sp in (self.ac_w_spin, self.ac_h_spin, self.ac_dpi_spin):
+            sp.setEnabled(enabled and is_custom)
+        self._update_ac_sw_hint()
+
+    def _update_ac_sw_hint(self) -> None:
+        if not self.ac_tablet_switch.isChecked():
+            self.ac_sw_hint.setText("当前关闭：应用流转将使用标准手机竖屏比例（1080×1920 / 420 DPI）")
+            return
+        presets = {
+            "tablet_16_9": (1920, 1080, 240),
+            "tablet_16_10": (1920, 1200, 240),
+            "tablet_4_3": (1600, 1200, 240),
+            "phone_9_16": (1080, 1920, 420),
+        }
+        key = self.ac_preset_combo.currentData() or "tablet_16_9"
+        w, h, dpi = presets.get(key, (self.ac_w_spin.value(), self.ac_h_spin.value(), self.ac_dpi_spin.value()))
+        sw = int(min(w, h) * 160 / max(1, dpi))
+        tag = "可触发平板/折叠屏大屏双栏适配" if sw >= 600 else "手机布局（自定义比例）"
+        self.ac_sw_hint.setText(f"初始虚拟屏：{w}×{h} @ {dpi} DPI · 最小宽度 sw={sw}dp（{tag}）· 窗口可拖拽实时缩放")
 
     def read_settings(self, s: Settings) -> None:
         if self.codec_combo.isEnabled():
@@ -312,9 +400,15 @@ class SettingsPage(QWidget):
             s.rdp_username = self.rdp_user_edit.text().strip() or "screenconnect"
             s.rdp_password = self.rdp_pass_edit.text() or "screenconnect"
             s.phone_mirror_bitrate_mbps = self.pm_bitrate_spin.value()
+            s.app_cast_tablet_mode = self.ac_tablet_switch.isChecked()
+            s.app_cast_preset = self.ac_preset_combo.currentData() or "tablet_16_9"
+            s.app_cast_custom_w = self.ac_w_spin.value()
+            s.app_cast_custom_h = self.ac_h_spin.value()
+            s.app_cast_custom_dpi = self.ac_dpi_spin.value()
             s.extend_w = self.extend_w_spin.value()
             s.extend_h = self.extend_h_spin.value()
             s.extend_hz = self.extend_hz_spin.value()
+        s.app_cast_force_relaunch = self.ac_relaunch_switch.isChecked()
         s.ime_mode = self.ime_combo.currentData() or ImeMode.ANDROID.value
         s.phone_mirror_always_on_top = self.pm_top_switch.isChecked()
         s.auto_reconnect = self.auto_reconnect.isChecked()

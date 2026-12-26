@@ -9,10 +9,11 @@ from __future__ import annotations
 import logging
 import queue
 import threading
+import time
 from typing import Callable
 
 import numpy as np
-from PySide6.QtCore import Qt, QRect, Signal
+from PySide6.QtCore import Qt, QRect, QTimer, Signal
 from PySide6.QtGui import QGuiApplication, QImage, QKeyEvent, QMouseEvent, QPainter, QWheelEvent
 from PySide6.QtWidgets import (
     QHBoxLayout,
@@ -310,6 +311,16 @@ class PhoneMirrorWindow(QWidget):
         self._last_video_size: tuple[int, int] = (0, 0)
         self._top_bar_h = 38
         self._nav_bar_h = 44
+        self._follow_window_aspect = False
+        self._target_long_edge = 1920
+        self._autofit_in_progress = False
+        self._suppress_autofit_until = 0.0
+        self._last_requested_vd_size: tuple[int, int] = (0, 0)
+
+        self._resize_timer = QTimer(self)
+        self._resize_timer.setSingleShot(True)
+        self._resize_timer.setInterval(280)
+        self._resize_timer.timeout.connect(self._apply_window_aspect_to_vd)
 
         self.setWindowTitle("ScreenConnect · 手机镜像")
         self.resize(360, 760)
@@ -406,13 +417,38 @@ class PhoneMirrorWindow(QWidget):
     def _update_source_buttons(self) -> None:
         pass
 
-    def start_mirror(self, serial: str, bitrate_mbps: int = 8,
-                     max_fps: int = 60, max_size: int = 1920) -> None:
+    def start_mirror(
+        self,
+        serial: str,
+        bitrate_mbps: int = 8,
+        max_fps: int = 60,
+        max_size: int = 1920,
+        *,
+        source_tag: str = "scrcpy",
+        new_display: str = "",
+        start_app: str = "",
+        app_title: str = "",
+        follow_window_aspect: bool = False,
+        target_long_edge: int = 1920,
+    ) -> None:
         self.stop_mirror()
-        self._active_source = "scrcpy"
+        self._active_source = source_tag
+        self._follow_window_aspect = bool(follow_window_aspect and new_display)
+        self._target_long_edge = max(960, min(2560, int(target_long_edge)))
+        self._last_requested_vd_size = (0, 0)
         self._update_source_buttons()
-        self._title_lbl.setText(f"scrcpy · 连接 {serial}…")
-        self._canvas.set_placeholder("正在通过 ADB scrcpy 连接安卓手机画面…")
+        if source_tag == "app_cast":
+            label = app_title or "虚拟桌面"
+            self._title_lbl.setText(f"应用流转 · {label} · 连接中…")
+            self._canvas.set_placeholder(
+                f"正在手机独立虚拟屏启动「{label}」…\n\n"
+                + ("提示：拖动此窗口边缘可实时改变安卓虚拟屏比例与横竖屏布局"
+                   if self._follow_window_aspect
+                   else "提示：此应用仅在电脑窗口显示，手机屏幕可正常使用其他应用")
+            )
+        else:
+            self._title_lbl.setText(f"scrcpy · 连接 {serial}…")
+            self._canvas.set_placeholder("正在通过 ADB scrcpy 连接安卓手机画面…")
         host = ScrcpyHost(
             serial=serial,
             on_frame=self._on_frame_bg,
@@ -421,6 +457,9 @@ class PhoneMirrorWindow(QWidget):
             bitrate_mbps=bitrate_mbps,
             max_fps=max_fps,
             max_size=max_size,
+            new_display=new_display,
+            start_app=start_app,
+            app_title=app_title,
         )
         self._scrcpy = host
         self._canvas.set_scrcpy(host)
@@ -429,6 +468,18 @@ class PhoneMirrorWindow(QWidget):
         self.show()
         self.raise_()
         self.activateWindow()
+
+    def launch_app_on_active_vd(self, package: str, label: str = "", force_restart: bool = True) -> bool:
+        """Switch the running app inside an active App Continuity virtual display."""
+        if self._scrcpy is None or self._active_source != "app_cast":
+            return False
+        self._scrcpy.send_start_app(package, force_restart=force_restart)
+        if label:
+            self._scrcpy.device_name = label
+            w, h = self._last_video_size
+            suffix = f" · {w}×{h}" if w > 0 and h > 0 else ""
+            self._title_lbl.setText(f"应用流转 · {label}{suffix}")
+        return True
 
     def start_android_cast(self, send_json: Callable[[dict], None]) -> None:
         self.stop_mirror()
@@ -474,6 +525,8 @@ class PhoneMirrorWindow(QWidget):
             self._title_lbl.setText(f"原生投屏错误：{msg[:40]}")
 
     def stop_mirror(self) -> None:
+        self._resize_timer.stop()
+        self._follow_window_aspect = False
         host, self._scrcpy = self._scrcpy, None
         dec, self._cast_decoder = self._cast_decoder, None
         self._ws_sender = None
@@ -517,14 +570,56 @@ class PhoneMirrorWindow(QWidget):
         scale = min(max_canvas_w / vw, max_canvas_h / vh, 1.0)
         canvas_w = max(220, int(round(vw * scale)))
         canvas_h = max(220, int(round(vh * scale)))
-        self.resize(canvas_w, canvas_h + chrome_h)
+        self._autofit_in_progress = True
+        try:
+            self.resize(canvas_w, canvas_h + chrome_h)
+        finally:
+            self._autofit_in_progress = False
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        if (
+            self._follow_window_aspect
+            and self._scrcpy is not None
+            and not self._autofit_in_progress
+            and self.isVisible()
+        ):
+            self._resize_timer.start()
+
+    def _apply_window_aspect_to_vd(self) -> None:
+        """Resize Android Virtual Display live to match the PC window's dragged aspect ratio."""
+        if not self._follow_window_aspect or self._scrcpy is None:
+            return
+        cw = max(120, self._canvas.width())
+        ch = max(120, self._canvas.height())
+        long_edge = self._target_long_edge
+        if cw >= ch:
+            tw = long_edge
+            th = int(round(long_edge * (ch / cw)))
+        else:
+            th = long_edge
+            tw = int(round(long_edge * (cw / ch)))
+        tw = max(480, min(2560, (tw // 8) * 8))
+        th = max(480, min(2560, (th // 8) * 8))
+        if (tw, th) == self._last_requested_vd_size or (tw, th) == self._last_video_size:
+            return
+        self._last_requested_vd_size = (tw, th)
+        # Prevent incoming session meta from snapping the user's dragged window back!
+        self._suppress_autofit_until = time.monotonic() + 2.5
+        self._scrcpy.send_resize_display(tw, th)
 
     def _on_meta_ui(self, name: str, w: int, h: int) -> None:
-        prefix = "原生投屏" if self._active_source == "android_cast" else (name or "Android")
+        if self._active_source == "android_cast":
+            prefix = "原生投屏"
+        elif self._active_source == "app_cast":
+            prefix = f"应用流转 · {name}" if name else "应用流转"
+        else:
+            prefix = name or "Android"
         self._title_lbl.setText(f"{prefix} · {w}×{h}")
         if (w, h) != self._last_video_size and w > 0 and h > 0:
             self._last_video_size = (w, h)
-            self._fit_window_to_video(w, h)
+            if time.monotonic() >= self._suppress_autofit_until:
+                self._fit_window_to_video(w, h)
 
     def _on_error_ui(self, msg: str) -> None:
         self._title_lbl.setText(f"手机镜像错误：{msg[:50]}")

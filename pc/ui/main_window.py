@@ -47,6 +47,7 @@ class _UiRelay(QObject):
     share_error = Signal(str)
     ime_proxy_toggle = Signal(bool, str)
     wireless_adb_done = Signal(bool, str)
+    android_apps_loaded = Signal(object)
 
 
 class MainWindow(FluentWindow):
@@ -67,6 +68,7 @@ class MainWindow(FluentWindow):
         self._relay.share_error.connect(self._show_share_error)
         self._relay.ime_proxy_toggle.connect(self._toggle_ime_proxy)
         self._relay.wireless_adb_done.connect(self._on_wireless_adb_done)
+        self._relay.android_apps_loaded.connect(self._on_android_apps_loaded)
 
         self.share = ShareController(
             self.host,
@@ -95,6 +97,7 @@ class MainWindow(FluentWindow):
         self._host_started = False
         self._usb_serial: str | None = None
         self._usb_busy = False
+        self._apps_loaded_serial: str | None = None
         self._mode: Mode = Mode.CLOSED
         self._tablet_w: int = 0
         self._tablet_h: int = 0
@@ -309,7 +312,65 @@ class MainWindow(FluentWindow):
             cfg["h"] = stream_info.get("h")
         self.host.send_json(cfg)
 
-    # ---- Phone Mirror (scrcpy + Android native MediaProjection) -------------
+    # ---- Phone Mirror (scrcpy + Android native MediaProjection + App Continuity) ----
+    def _resolve_app_cast_display(self) -> tuple[str, int]:
+        """Compute scrcpy `new_display=WxH/DPI` spec and target long edge from settings."""
+        s = self.settings
+        if not s.app_cast_tablet_mode:
+            return "1080x1920/420", 1920
+        presets = {
+            "tablet_16_9": (1920, 1080, 240),
+            "tablet_16_10": (1920, 1200, 240),
+            "tablet_4_3": (1600, 1200, 240),
+            "phone_9_16": (1080, 1920, 420),
+        }
+        w, h, dpi = presets.get(
+            s.app_cast_preset,
+            (s.app_cast_custom_w, s.app_cast_custom_h, s.app_cast_custom_dpi),
+        )
+        w = max(480, min(2560, (int(w) // 8) * 8))
+        h = max(480, min(2560, (int(h) // 8) * 8))
+        dpi = max(120, min(640, int(dpi)))
+        return f"{w}x{h}/{dpi}", max(w, h)
+
+    def refresh_android_apps(self) -> None:
+        serial = self._usb_serial
+        if not serial:
+            serials = list_devices()
+            if serials:
+                serial = serials[0]
+                self._usb_serial = serial
+        if not serial:
+            InfoBar.warning("未检测到 ADB 设备", "应用流转需要有线或无线 ADB 连接", duration=3000, parent=self)
+            return
+        self.conn_page.set_apps_loading(True)
+
+        def work() -> None:
+            from streaming.scrcpy_host import list_android_apps
+            apps = list_android_apps(serial)
+            self._relay.android_apps_loaded.emit((serial, apps))
+
+        threading.Thread(target=work, daemon=True, name="scrcpy-list-apps").start()
+
+    def _on_android_apps_loaded(self, payload) -> None:
+        serial, apps = payload
+        self._apps_loaded_serial = serial
+        self.conn_page.set_android_apps(apps, self.settings.app_cast_package)
+
+    def on_home_app_cast_selected(self, package: str, label: str) -> None:
+        self.settings.app_cast_package = package
+        self.settings.app_cast_label = label
+        self.settings.save()
+        if self._mode == Mode.PHONE_MIRROR and self.settings.phone_mirror_source == "app_cast":
+            if package and self._phone_win.launch_app_on_active_vd(
+                package, label, force_restart=self.settings.app_cast_force_relaunch
+            ):
+                return
+            try:
+                self._enter_phone_mirror(force_source="app_cast")
+            except Exception as exc:
+                InfoBar.error("启动流转应用失败", str(exc), duration=4500, parent=self)
+
     def _enter_phone_mirror(self, force_source: str | None = None) -> None:
         source = force_source or self.settings.phone_mirror_source or "auto"
         if source != "android_cast" and not self._usb_serial:
@@ -332,25 +393,51 @@ class MainWindow(FluentWindow):
 
         if not self._usb_serial:
             raise RuntimeError(
-                "scrcpy 模式需要已授权的 ADB 设备（USB 或无线 ADB）；"
-                "或将手机镜像源切换为「选择应用 / 安卓原生投屏」以无线免 ADB 使用。"
+                "scrcpy / 应用流转模式需要已授权的 ADB 设备（USB 或无线调试 ADB）；"
+                "或切换为「安卓应用投屏」以无线免 ADB 使用。"
             )
         if self._connected:
             self.host.send_json({"t": "phone_cast", "action": "stop"})
+
+        if source == "app_cast":
+            if self._apps_loaded_serial != self._usb_serial:
+                self.refresh_android_apps()
+            vd_spec, long_edge = self._resolve_app_cast_display()
+            pkg = self.settings.app_cast_package.strip()
+            start_arg = (
+                ("+" + pkg) if (pkg and self.settings.app_cast_force_relaunch) else pkg
+            )
+            self._phone_win.start_mirror(
+                serial=self._usb_serial,
+                bitrate_mbps=self.settings.phone_mirror_bitrate_mbps,
+                max_fps=self.settings.phone_mirror_max_fps,
+                max_size=max(self.settings.phone_mirror_max_size, long_edge),
+                source_tag="app_cast",
+                new_display=vd_spec,
+                start_app=start_arg,
+                app_title=self.settings.app_cast_label or pkg or "虚拟桌面",
+                follow_window_aspect=self.settings.app_cast_tablet_mode,
+                target_long_edge=long_edge,
+            )
+            return
+
         self._phone_win.start_mirror(
             serial=self._usb_serial,
             bitrate_mbps=self.settings.phone_mirror_bitrate_mbps,
             max_fps=self.settings.phone_mirror_max_fps,
             max_size=self.settings.phone_mirror_max_size,
+            source_tag="scrcpy",
         )
 
     def _on_phone_source_switch(self, source: str) -> None:
-        if source not in ("scrcpy", "android_cast", "auto"):
+        if source not in ("scrcpy", "android_cast", "app_cast", "auto"):
             return
         self.settings.phone_mirror_source = source
         self.settings.save()
         self.settings_page.load_from_settings(self.settings)
         self.conn_page.sync_protocol_controls(self.settings.protocol, source)
+        if source == "app_cast" and self._usb_serial and self._apps_loaded_serial != self._usb_serial:
+            self.refresh_android_apps()
         if self._connected:
             self.host.send_json({"t": "stream_params", **self.settings.to_wire_params()})
         if self._mode == Mode.PHONE_MIRROR:
