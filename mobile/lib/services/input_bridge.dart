@@ -28,6 +28,7 @@ class InputBridge {
   static const _phoneCastChannel = MethodChannel('screenconnect/phone_cast');
   static const _phoneCastFrames = EventChannel('screenconnect/phone_cast_frames');
   static const _vdChannel = MethodChannel('screenconnect/vd');
+  static const _nativeLogChannel = MethodChannel('screenconnect/native_log');
 
   static StreamSubscription<String>? _penSub;
   static StreamSubscription<dynamic>? _streamSub;
@@ -329,6 +330,26 @@ class InputBridge {
   static Future<void> openAccessibility() => _invoke(_injectChannel, 'openAccessibility');
   static Future<void> openOverlay() => _invoke(_injectChannel, 'openOverlay');
   static Future<void> openIme() => _invoke(_injectChannel, 'openIme');
+
+  static void bindNativeLogs() {
+    _nativeLogChannel.setMethodCallHandler((MethodCall call) async {
+      if (call.method == 'log' && call.arguments is Map) {
+        final args = call.arguments as Map;
+        final level = args['level']?.toString() ?? 'info';
+        final tag = args['tag']?.toString() ?? 'NATIVE';
+        final title = args['title']?.toString() ?? '';
+        final detail = args['detail']?.toString() ?? '';
+        switch (level) {
+          case 'error':
+            AppLogger.instance.error(tag, title, detail);
+          case 'warn':
+            AppLogger.instance.warn(tag, title, detail);
+          default:
+            AppLogger.instance.info(tag, title, detail);
+        }
+      }
+    });
+  }
 
   // ---- Android Virtual Display inspection & offline force-close ----
   static Future<List<Map<String, dynamic>>> listVirtualDisplays() async {

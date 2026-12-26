@@ -74,6 +74,7 @@ class ShareController:
         self._vdd_rect = (0, 0, 0, 0)
         self._vdd_monitor = -1
         self._on_tablet = False
+        self._cursor_on_vdd = False
         self._android_editable_focus = False
         self._android_focus_text = ""
         self._cursor_x = 0.0
@@ -151,6 +152,7 @@ class ShareController:
         self._tracker.stop()
         self._stop_session()
         self._on_tablet = False
+        self._cursor_on_vdd = False
         self._left_down = False
         self._dragging = False
         self._drag_points.clear()
@@ -290,8 +292,9 @@ class ShareController:
 
         pos = self._resolve(x, y)
         if pos is None:
-            if self._on_tablet:
+            if self._on_tablet or self._cursor_on_vdd:
                 self._on_tablet = False
+                self._cursor_on_vdd = False
                 self._left_down = False
                 self._dragging = False
                 self._drag_points.clear()
@@ -300,17 +303,21 @@ class ShareController:
                 self._update_ime_proxy()
             return
 
+        self._cursor_on_vdd = True
         # If a Windows app is covering this pixel on the VDD, let Windows handle
-        # the cursor natively (and only penetrate to Android on empty VDD space!)
+        # clicks/drags natively, BUT KEEP sending `vmouse` so Android's pointer
+        # overlay remains visibly rendered on top of the floating Windows app!
+        nx, ny = pos
         if self._point_hits_vdd_window(x, y):
             if self._on_tablet:
                 self._on_tablet = False
                 self._left_down = False
                 self._dragging = False
                 self._drag_points.clear()
-                log.info("share: cursor entered Windows app on VDD (%.0f, %.0f)", x, y)
-                self._host.send_json({"t": "cross", "to": "pc"})
+                log.info("share: cursor entered Windows app on VDD (%.0f, %.0f) — keeping Android cursor visible", x, y)
                 self._update_ime_proxy()
+            if name == "move":
+                self._host.send_json({"t": "vmouse", "x": nx, "y": ny})
             return
 
         if not self._on_tablet:
@@ -320,7 +327,6 @@ class ShareController:
             self._host.send_json({"t": "cross", "to": "tablet"})
             self._update_ime_proxy()
 
-        nx, ny = pos
         if name == "move":
             self._host.send_json({"t": "vmouse", "x": nx, "y": ny})
             if self._left_down:
@@ -410,10 +416,12 @@ class ShareController:
     def _update_ime_proxy(self) -> None:
         if not self._on_ime_proxy_toggle:
             return
+        # Show the top-center Windows IME bar ONLY when Windows IME mode is active
+        # AND Android actually needs text input (soft keyboard open or EditText focused)!
         should_show = (
             self._vdd is not None
             and self._settings.ime_mode == ImeMode.WINDOWS.value
-            and (self._on_tablet or self._android_editable_focus)
+            and self._android_editable_focus
         )
         self._on_ime_proxy_toggle(should_show, self._android_focus_text)
 

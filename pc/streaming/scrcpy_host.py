@@ -73,8 +73,8 @@ def _detect_scrcpy_jar_version(jar_path: Path) -> str:
 
 
 def kill_scrcpy_server(serial: str) -> bool:
-    """Force-terminate any lingering `scrcpy-server` process on Android so no orphan
-    VirtualDisplay remains holding input/side-swipe focus."""
+    """Force-terminate any lingering `scrcpy-server` process on Android and nudge
+    Display 0 focus back so physical side-swipe gestures work normally."""
     if not serial:
         return False
     r = run_adb(
@@ -84,6 +84,7 @@ def kill_scrcpy_server(serial: str) -> bool:
             "pkill -TERM -f com.genymobile.scrcpy.Server 2>/dev/null; "
             "sleep 0.25; "
             "pkill -KILL -f com.genymobile.scrcpy.Server 2>/dev/null; "
+            "input -d 0 keyevent 0 2>/dev/null; "
             "true",
         ],
         serial=serial,
@@ -366,11 +367,15 @@ class ScrcpyHost:
                 "send_frame_meta=true",
             ]
             if self._new_display:
+                # CRITICAL: keep vd_system_decorations=false!
+                # Setting vd_system_decorations=true attaches Android SystemUI's
+                # EdgeBackGestureHandler onto the VirtualDisplay, which on Honor/Android 15-17
+                # breaks the phone's physical side-swipe back gesture even after closing the VD!
+                # PhoneMirrorWindow already provides permanent Back/Home/Recents nav buttons.
                 srv_args.extend([
                     f"new_display={self._new_display}",
                     "vd_destroy_content=true",
-                    "vd_system_decorations=true",
-                    "display_ime_policy=local",
+                    "vd_system_decorations=false",
                 ])
 
             # Wrap scrcpy-server in an on-device POSIX sh watchdog:

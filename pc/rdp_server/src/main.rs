@@ -322,6 +322,7 @@ fn run_capture_worker(
     let mut egfx_surface_id: Option<u16> = None;
     let mut sent_first_frame = false;
     let mut force_full = true;
+    let mut force_frames_remaining: u8 = 3;
     let mut suppressed_since: Option<Instant> = None;
     let session_start = Instant::now();
     let mut frames_sent: u64 = 0;
@@ -372,7 +373,9 @@ fn run_capture_worker(
 
             if (new_rect.width, new_rect.height) != session_dims {
                 session_dims = (new_rect.width, new_rect.height);
-                capturer.invalidate_prev();
+                // Display rotated or resized: recreate DXGI duplication + staging texture
+                // so portrait/landscape dimensions never mismatch old staging buffers!
+                capturer.reset_dxgi();
 
                 let egfx_active =
                     gfx_handle.is_some() && gfx_shared.is_ready() && !encoder_failed;
@@ -394,6 +397,7 @@ fn run_capture_worker(
                             egfx_surface_id = Some(id);
                             gfx_shared.flush(gfx);
                             force_full = true;
+                            force_frames_remaining = 4;
                             let _ = event_tx.blocking_send(WorkerEvent::GraphicsResize(
                                 DesktopSize {
                                     width: new_rect.width,
@@ -439,6 +443,10 @@ fn run_capture_worker(
 
         if redraw_flag.swap(false, Ordering::AcqRel) {
             force_full = true;
+        }
+        if force_frames_remaining > 0 {
+            force_full = true;
+            force_frames_remaining -= 1;
         }
 
         // 4. Frame pacing

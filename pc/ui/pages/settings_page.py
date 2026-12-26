@@ -219,7 +219,8 @@ class SettingsPage(QWidget):
         sl.addWidget(BodyLabel("共享模式输入方案 (IME · 支持运行中热切换)", misc_card))
         self.ime_combo = ComboBox(misc_card)
         self.ime_combo.addItem("安卓端输入法（推荐 · 物理按键直传，保持手机默认输入法）", userData=ImeMode.ANDROID.value)
-        self.ime_combo.addItem("Windows 端顶部悬浮输入条（点击才聚焦，不打断前台）", userData=ImeMode.WINDOWS.value)
+        self.ime_combo.addItem("Windows 端顶部悬浮输入条（安卓唤起输入时自动显示，不抢焦点）", userData=ImeMode.WINDOWS.value)
+        self.ime_combo.currentIndexChanged.connect(self._on_ime_mode_changed)
         sl.addWidget(self.ime_combo)
 
         pm_res_row = QHBoxLayout()
@@ -352,6 +353,17 @@ class SettingsPage(QWidget):
             self._sync_locks_and_codec()
         finally:
             self._loading = False
+
+    def _on_ime_mode_changed(self, *_args) -> None:
+        """Hot-switch Share Mode IME immediately without needing to scroll down & click Save."""
+        if self._loading:
+            return
+        mode = self.ime_combo.currentData() or ImeMode.ANDROID.value
+        if self._win.settings.ime_mode == mode:
+            return
+        self._win.settings.ime_mode = mode
+        self._win.settings.save()
+        self._win.on_settings_applied()
 
     def _on_app_cast_control_changed(self, *_args) -> None:
         """Auto-persist App Continuity switches/combos immediately so switching back

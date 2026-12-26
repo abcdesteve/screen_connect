@@ -93,6 +93,8 @@ object ShareOverlayManager {
                     val created = createOverlay(hostCtx, wm, useA11yType, id, px, py, pw, ph, z)
                     if (created != null) {
                         windows[id] = created
+                        // Keep PC mouse pointer arrow drawn ON TOP of this floating PC window!
+                        ScreenConnectInjector.get(context).bringCursorToFront()
                     }
                 } else {
                     val p = existing.params

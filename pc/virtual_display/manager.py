@@ -169,31 +169,25 @@ class VirtualDisplaySession:
 
     def rotate(self, w: int, h: int, rotation_deg: int | None = None) -> device.DisplayInfo | None:
         """Synchronously rotate this live virtual display to match Android's
-        new orientation WITHOUT unplugging/recreating the monitor.
+        portrait/landscape parity WITHOUT unplugging/recreating the monitor.
 
-        w, h: new Android physical dimensions (already swapped on rotation).
-        rotation_deg: Android Display.rotation in degrees (0, 90, 180, 270)
-                      if reported; otherwise inferred from w vs h.
+        IMPORTANT: Android already rotates VideoScreen upright for 0°/90°/180°/270°!
+        Therefore Windows VDD must ONLY ever use two orientations:
+          - Landscape (w >= h) -> DMDO_DEFAULT (0)
+          - Portrait  (h >  w) -> DMDO_90 (1)
+        Never flip Windows to DMDO_180 (2) or DMDO_270 (3) — doing so double-rotates
+        the image upside-down AND triggers a 2s Windows display mode reset on 180° flips!
         """
         if self.info is None or self.driver_index is None:
             return None
         dev = device.find_vdd_display_by_driver_index(self.driver_index) or self.info
         want_portrait = h > w
-
-        if rotation_deg is not None:
-            deg = int(rotation_deg) % 360
-            # Map Android surface rotation to Windows DMDO orientation while
-            # guaranteeing portrait/landscape parity matches (w, h).
-            orient = {0: 0, 90: 1, 180: 2, 270: 3}.get(deg, 1 if want_portrait else 0)
-            if want_portrait and orient in (0, 2):
-                orient = 1 if deg in (0, 90) else 3
-            elif not want_portrait and orient in (1, 3):
-                orient = 0 if deg in (0, 90) else 2
-        else:
-            orient = 1 if want_portrait else 0
+        orient = 1 if want_portrait else 0
 
         if dev.orientation == orient and (dev.width > dev.height) == (w >= h):
             self.info = dev
+            log.info("virtual display %s already %s (orient=%d); skipping Windows display reset",
+                     dev.device, "portrait" if want_portrait else "landscape", orient)
             return dev
 
         if device.rotate_display(dev.device, orient, x=self.x, y=self.y):

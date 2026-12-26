@@ -11,13 +11,38 @@ import android.util.Log
 import android.view.KeyEvent
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
 import java.lang.ref.WeakReference
+
+/**
+ * Routes Kotlin native diagnostics directly into Android's in-app Log screen
+ * (`AppLogger` via `screenconnect/native_log`) without needing flutter/logcat.
+ */
+object NativeLogBridge {
+    @Volatile var sink: ((level: String, tag: String, title: String, detail: String) -> Unit)? = null
+
+    fun info(tag: String, title: String, detail: String = "") {
+        Log.i("SC.$tag", "$title $detail")
+        sink?.invoke("info", tag, title, detail)
+    }
+
+    fun warn(tag: String, title: String, detail: String = "") {
+        Log.w("SC.$tag", "$title $detail")
+        sink?.invoke("warn", tag, title, detail)
+    }
+
+    fun error(tag: String, title: String, detail: String = "") {
+        Log.e("SC.$tag", "$title $detail")
+        sink?.invoke("error", tag, title, detail)
+    }
+}
 
 /**
  * Accessibility service bound by ScreenConnectInjector for:
  *  1. Share-mode gesture dispatch (tap / longPress / drag / scroll / nav)
- *  2. Input focus & live text tracking: reports when an Android EditText gains/loses
- *     focus along with its current text (so PC's top-center Win IME bar can mirror it!)
+ *  2. Input-needed detection: detects BOTH any 3rd-party soft keyboard popping up
+ *     (`AccessibilityWindowInfo.TYPE_INPUT_METHOD`) AND focused editable nodes
+ *     (`FOCUS_INPUT`), reporting live text without changing default IME!
  *  3. Universal text injection (`ACTION_SET_TEXT`) that works with ANY default Android
  *     keyboard (Gboard / Sogou / Baidu / Honor) without switching default IME!
  */
@@ -27,8 +52,28 @@ class MyAccessibilityService : AccessibilityService() {
         private const val TAG = "SC.A11y"
         private val mainHandler = Handler(Looper.getMainLooper())
         @Volatile var focusListener: ((Boolean, String) -> Unit)? = null
-        @Volatile private var lastEditable: Boolean = false
+        @Volatile private var lastActive: Boolean = false
         @Volatile private var lastText: String = ""
+
+        /** Dump all interactive Accessibility windows + their displayId/focus state
+         *  into the Android in-app Log page to diagnose gesture/display focus bugs. */
+        fun dumpWindowFocusDiagnostics(): String {
+            val svc = AccessibilityServiceHelper.service ?: return "A11y未绑定"
+            return runCatching {
+                val wins = svc.windows ?: return "windows=null"
+                wins.joinToString(" | ") { w ->
+                    val disp = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) w.displayId else 0
+                    val typeName = when (w.type) {
+                        AccessibilityWindowInfo.TYPE_APPLICATION -> "APP"
+                        AccessibilityWindowInfo.TYPE_INPUT_METHOD -> "IME"
+                        AccessibilityWindowInfo.TYPE_SYSTEM -> "SYS"
+                        AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY -> "A11Y_OVL"
+                        else -> "T${w.type}"
+                    }
+                    "d=$disp $typeName foc=${w.isFocused} act=${w.isActive}"
+                }
+            }.getOrElse { "dumpErr=${it.message}" }
+        }
 
         private fun findFocusedEditable(): AccessibilityNodeInfo? {
             val svc = AccessibilityServiceHelper.service ?: return null
@@ -161,7 +206,39 @@ class MyAccessibilityService : AccessibilityService() {
         super.onServiceConnected()
         AccessibilityServiceHelper.bind(this)
         ScreenConnectInjector.get(this).onAccessibilityConnected()
-        Log.i(TAG, "AccessibilityService connected (canPerformGestures + canRetrieveWindowContent)")
+        NativeLogBridge.info("A11Y", "无障碍服务已连接", dumpWindowFocusDiagnostics())
+    }
+
+    private fun evaluateInputState(eventSource: AccessibilityNodeInfo?) {
+        val imeVisible = runCatching {
+            windows?.any { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD } == true
+        }.getOrDefault(false)
+
+        var editableNode: AccessibilityNodeInfo? = null
+        var ownedNode = false
+        if (eventSource?.isEditable == true) {
+            editableNode = eventSource
+        } else {
+            editableNode = findFocusedEditable()
+            ownedNode = editableNode != null
+        }
+
+        val active = imeVisible || (editableNode != null)
+        val text = if (editableNode != null) readNodeText(editableNode) else if (active) lastText else ""
+        if (ownedNode) {
+            @Suppress("DEPRECATION")
+            editableNode?.recycle()
+        }
+
+        if (active != lastActive || (active && text != lastText)) {
+            val changedActive = active != lastActive
+            lastActive = active
+            lastText = text
+            if (changedActive) {
+                NativeLogBridge.info("IME", "安卓输入状态变化", "active=$active imeWindow=$imeVisible")
+            }
+            focusListener?.invoke(active, text)
+        }
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -170,15 +247,10 @@ class MyAccessibilityService : AccessibilityService() {
             AccessibilityEvent.TYPE_VIEW_FOCUSED,
             AccessibilityEvent.TYPE_VIEW_CLICKED,
             AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED,
-            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
+            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED,
+            AccessibilityEvent.TYPE_WINDOWS_CHANGED -> {
                 val src = event.source
-                val editable = src?.isEditable == true
-                val text = if (editable && src != null) readNodeText(src) else ""
-                if (editable != lastEditable || (editable && text != lastText)) {
-                    lastEditable = editable
-                    lastText = text
-                    focusListener?.invoke(editable, text)
-                }
+                evaluateInputState(src)
                 @Suppress("DEPRECATION")
                 src?.recycle()
             }
@@ -190,9 +262,9 @@ class MyAccessibilityService : AccessibilityService() {
     override fun onUnbind(intent: Intent?): Boolean {
         ScreenConnectInjector.get(this).onAccessibilityDisconnected()
         AccessibilityServiceHelper.unbind()
-        lastEditable = false
+        lastActive = false
         lastText = ""
-        Log.w(TAG, "AccessibilityService unbound")
+        NativeLogBridge.warn("A11Y", "无障碍服务已解绑")
         return super.onUnbind(intent)
     }
 }

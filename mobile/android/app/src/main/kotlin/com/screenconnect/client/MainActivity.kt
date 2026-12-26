@@ -45,6 +45,8 @@ class MainActivity : FlutterActivity() {
     private var shareOverlayChannel: MethodChannel? = null
     private var clipboardChannel: MethodChannel? = null
     private var focusChannel: MethodChannel? = null
+    private var nativeLogChannel: MethodChannel? = null
+    private var vdDisplayListener: DisplayManager.DisplayListener? = null
 
     private var pendingCastBitrateMbps: Int = 8
     private var pendingCastMaxFps: Int = 60
@@ -356,6 +358,20 @@ class MainActivity : FlutterActivity() {
             }
         }
 
+        // Native -> Dart in-app Log screen channel (so all Kotlin diagnostics appear in LogScreen!)
+        nativeLogChannel = MethodChannel(messenger, "screenconnect/native_log")
+        NativeLogBridge.sink = { level, tag, title, detail ->
+            runOnUiThread {
+                runCatching {
+                    nativeLogChannel?.invokeMethod(
+                        "log",
+                        mapOf("level" to level, "tag" to tag, "title" to title, "detail" to detail),
+                    )
+                }
+            }
+        }
+        registerDisplayDiagnostics()
+
         // Android Virtual Display monitor & offline force-close trigger (scrcpy watchdog)
         MethodChannel(messenger, "screenconnect/vd").setMethodCallHandler { call, result ->
             when (call.method) {
@@ -367,7 +383,43 @@ class MainActivity : FlutterActivity() {
             }
         }
 
+        NativeLogBridge.info("APP", "引擎初始化完成", "displays=${listExtraDisplays().size}")
         Log.i("SC", "configureFlutterEngine complete: all channels registered")
+    }
+
+    private fun registerDisplayDiagnostics() {
+        if (vdDisplayListener != null) return
+        val dm = getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager ?: return
+        val listener = object : DisplayManager.DisplayListener {
+            override fun onDisplayAdded(displayId: Int) {
+                val d = dm.getDisplay(displayId)
+                NativeLogBridge.info(
+                    "VD",
+                    "虚拟屏已创建 #$displayId",
+                    "name=${d?.name} flags=${d?.flags} focus=${MyAccessibilityService.dumpWindowFocusDiagnostics()}",
+                )
+            }
+            override fun onDisplayRemoved(displayId: Int) {
+                NativeLogBridge.info(
+                    "VD",
+                    "虚拟屏已移除 #$displayId",
+                    "remaining=${listExtraDisplays().size} focus=${MyAccessibilityService.dumpWindowFocusDiagnostics()}",
+                )
+            }
+            override fun onDisplayChanged(displayId: Int) {}
+        }
+        dm.registerDisplayListener(listener, Handler(Looper.getMainLooper()))
+        vdDisplayListener = listener
+    }
+
+    override fun onDestroy() {
+        vdDisplayListener?.let { l ->
+            runCatching {
+                (getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager)?.unregisterDisplayListener(l)
+            }
+        }
+        vdDisplayListener = null
+        super.onDestroy()
     }
 
     private fun listExtraDisplays(): List<Map<String, Any>> {
@@ -389,6 +441,12 @@ class MainActivity : FlutterActivity() {
     }
 
     private fun triggerVirtualDisplayKill(result: MethodChannel.Result) {
+        val before = listExtraDisplays()
+        NativeLogBridge.info(
+            "VD",
+            "手动触发关闭虚拟屏",
+            "before=${before.size} wins=[${MyAccessibilityService.dumpWindowFocusDiagnostics()}]",
+        )
         // 1. Write the on-device watchdog trigger file (works completely offline without USB/PC!)
         runCatching {
             val dir = getExternalFilesDir(null)
@@ -396,21 +454,28 @@ class MainActivity : FlutterActivity() {
                 dir.mkdirs()
                 File(dir, ".kill_vd").writeText(System.currentTimeMillis().toString())
             }
-        }.onFailure { Log.w("SC.VD", "Failed writing .kill_vd marker: ${it.message}") }
+        }.onFailure { NativeLogBridge.warn("VD", "写入 .kill_vd 失败", "${it.message}") }
 
         // 2. Also stop our own PhoneCastService virtual display if running
         runCatching { PhoneCastService.stop(this) }
 
-        // 3. Wait briefly for watchdog to kill scrcpy-server, then report remaining displays
+        // 3. Pull window/input focus back onto Display 0
+        runCatching { window?.decorView?.requestFocus() }
+
+        // 4. Wait briefly for watchdog to kill scrcpy-server, then report remaining displays
         Handler(Looper.getMainLooper()).postDelayed({
             val remaining = listExtraDisplays()
-            // Clean up marker if no displays remain
             if (remaining.isEmpty()) {
                 runCatching {
                     val dir = getExternalFilesDir(null)
                     if (dir != null) File(dir, ".kill_vd").delete()
                 }
             }
+            NativeLogBridge.info(
+                "VD",
+                "关闭虚拟屏结果",
+                "after=${remaining.size} wins=[${MyAccessibilityService.dumpWindowFocusDiagnostics()}]",
+            )
             result.success(remaining)
         }, 700L)
     }

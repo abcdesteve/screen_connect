@@ -245,6 +245,18 @@ class ScreenConnectInjector(context: Context) {
         }
     }
 
+    /** Ensure the pointer overlay stays above newly added Share-mode floating PC windows. */
+    fun bringCursorToFront() {
+        handler.post {
+            if (!cursorVisible) return@post
+            val (w, h) = screenSize()
+            val px = (cursorX * (w - 1f)).toInt().coerceIn(0, (w - 1f).toInt())
+            val py = (cursorY * (h - 1f)).toInt().coerceIn(0, (h - 1f).toInt())
+            removeOverlayLocked()
+            ensureOverlay(px, py)
+        }
+    }
+
     private fun svc(): AccessibilityService? {
         val s = AccessibilityServiceHelper.service
         if (s == null) {

@@ -234,6 +234,8 @@ impl DxgiState {
             && cx < self.output_rect.right
             && cy >= self.output_rect.top
             && cy < self.output_rect.bottom
+            && self.output_w >= u32::from(rect.src_width)
+            && self.output_h >= u32::from(rect.src_height)
     }
 
     /// Acquires the next desktop frame via DXGI Desktop Duplication.
@@ -589,6 +591,14 @@ impl ScreenCapturer {
     pub fn invalidate_prev(&mut self) {
         self.has_prev = false;
         self.has_cur = false;
+    }
+
+    /// Force recreation of the DXGI Desktop Duplication session & staging texture
+    /// (required after display rotation / resolution change such as landscape <-> portrait).
+    pub fn reset_dxgi(&mut self) {
+        self.dxgi = None;
+        self.dxgi_backoff_frames = 0;
+        self.invalidate_prev();
     }
 
     /// Overlay a crisp software cursor onto `self.cur_frame` when DXGI captured the raw desktop.

@@ -17,6 +17,7 @@ import 'ui/theme.dart';
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
   WidgetsBinding.instance.addObserver(session);
+  InputBridge.bindNativeLogs();
   // Allow full 4-way auto-rotation across the entire app (incl. VideoScreen)!
   SystemChrome.setPreferredOrientations(const [
     DeviceOrientation.portraitUp,
@@ -126,6 +127,7 @@ class Session extends ChangeNotifier with WidgetsBindingObserver {
   void bindStreams() {
     if (_streamsBound) return;
     _streamsBound = true;
+    InputBridge.bindNativeLogs();
 
     // 1. Stylus / touch -> PC Windows Ink (PC Mirror & Extend modes)
     InputBridge.bindPenStream((json) {
@@ -511,14 +513,16 @@ class Session extends ChangeNotifier with WidgetsBindingObserver {
     videoH = h;
     _activeStreamSpec = spec;
     streamError = null;
-    streamReady = false;
-
     if (sameSession && proto == 'rdp') {
-      AppLogger.instance.info(_tag, 'RDP resize in-place', '${w}x$h');
-      await InputBridge.resizeStream(w, h);
+      // Do NOT call surfaceTexture.setDefaultBufferSize() or clear streamReady while
+      // AMediaCodec owns the Surface — EGFX ResetGraphics reconfigures the hardware
+      // decoder in-place without blacking out the portrait/landscape frame!
+      AppLogger.instance.info(_tag, 'RDP resize in-place (EGFX)', '${w}x$h');
       notifyListeners();
       return;
     }
+
+    streamReady = false;
 
     streamStage = proto == 'moonlight' ? '连接 Moonlight…' : '连接 RDP…';
     notifyListeners();
