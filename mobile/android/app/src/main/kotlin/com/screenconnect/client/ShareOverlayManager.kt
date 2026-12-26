@@ -34,6 +34,7 @@ object ShareOverlayManager {
 
     private data class FloatingWin(
         val id: Long,
+        val wm: WindowManager,
         val container: FrameLayout,
         val imageView: ImageView,
         val params: WindowManager.LayoutParams,
@@ -54,14 +55,17 @@ object ShareOverlayManager {
 
     /** Reconcile floating Android overlay windows against PC's latest layout list. */
     fun updateWindows(context: Context, specs: List<Map<String, Any>>) {
-        if (!Settings.canDrawOverlays(context)) {
+        val a11ySvc = AccessibilityServiceHelper.service
+        val canAppOverlay = Settings.canDrawOverlays(context)
+        if (!canAppOverlay && a11ySvc == null) {
             if (specs.isNotEmpty()) {
-                Log.w(TAG, "cannot draw share-mode floating windows: SYSTEM_ALERT_WINDOW not granted")
+                Log.w(TAG, "cannot draw share-mode floating windows: neither overlay permission nor accessibility bound")
             }
             return
         }
-        val appCtx = context.applicationContext
-        val wm = appCtx.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        val hostCtx: Context = if (canAppOverlay) context.applicationContext else a11ySvc!!
+        val useA11yType = !canAppOverlay
+        val wm = hostCtx.getSystemService(Context.WINDOW_SERVICE) as WindowManager
         val geo = OrientationMonitor.currentGeometry()
         val screenW = geo.width.coerceAtLeast(1)
         val screenH = geo.height.coerceAtLeast(1)
@@ -86,7 +90,7 @@ object ShareOverlayManager {
                 activeIds.add(id)
                 val existing = windows[id]
                 if (existing == null) {
-                    val created = createOverlay(appCtx, wm, id, px, py, pw, ph, z)
+                    val created = createOverlay(hostCtx, wm, useA11yType, id, px, py, pw, ph, z)
                     if (created != null) {
                         windows[id] = created
                     }
@@ -97,7 +101,7 @@ object ShareOverlayManager {
                         p.y = py
                         p.width = pw
                         p.height = ph
-                        runCatching { wm.updateViewLayout(existing.container, p) }
+                        runCatching { existing.wm.updateViewLayout(existing.container, p) }
                     }
                     existing.z = z
                 }
@@ -107,7 +111,7 @@ object ShareOverlayManager {
             val staleIds = windows.keys.filter { it !in activeIds }
             for (sid in staleIds) {
                 val removed = windows.remove(sid) ?: continue
-                runCatching { wm.removeView(removed.container) }
+                runCatching { removed.wm.removeView(removed.container) }
                 removed.lastBitmap?.recycle()
             }
         }
@@ -136,10 +140,9 @@ object ShareOverlayManager {
 
     /** Dismiss all floating PC window overlays (e.g. leaving Share Mode or disconnect). */
     fun clearAll(context: Context) {
-        val wm = context.applicationContext.getSystemService(Context.WINDOW_SERVICE) as WindowManager
         mainHandler.post {
             for ((_, win) in windows) {
-                runCatching { wm.removeView(win.container) }
+                runCatching { win.wm.removeView(win.container) }
                 win.lastBitmap?.recycle()
             }
             windows.clear()
@@ -149,6 +152,7 @@ object ShareOverlayManager {
     private fun createOverlay(
         ctx: Context,
         wm: WindowManager,
+        useA11yType: Boolean,
         id: Long,
         x: Int,
         y: Int,
@@ -195,7 +199,9 @@ object ShareOverlayManager {
             true
         }
 
-        val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        val type = if (useA11yType) {
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
         } else {
             @Suppress("DEPRECATION")
@@ -217,7 +223,7 @@ object ShareOverlayManager {
 
         return try {
             wm.addView(container, params)
-            FloatingWin(id, container, iv, params, z)
+            FloatingWin(id, wm, container, iv, params, z)
         } catch (e: Exception) {
             Log.e(TAG, "addView failed for share window $id: ${e.message}")
             null

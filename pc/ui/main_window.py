@@ -22,7 +22,13 @@ from adb import (
 )
 from clipboard_sync import ClipboardSyncManager
 from config import Settings
-from input.injector import PenInjector, send_key, send_mouse_wheel
+from input.injector import (
+    PenInjector,
+    is_admin,
+    relaunch_as_admin,
+    send_key,
+    send_mouse_wheel,
+)
 from input.keyboard_capture import KeyboardMonitor
 from input.mouse_capture import MouseMonitor
 from models import Mode, StreamProtocol
@@ -167,8 +173,43 @@ class MainWindow(FluentWindow):
         self.connect_tablet()
         self._refresh_usb()
         self._detect_leftover_vdd()
+        QTimer.singleShot(350, self._check_admin_privilege)
 
     # ---- startup checks -----------------------------------------------------
+    def _check_admin_privilege(self) -> None:
+        """Prompt user to elevate via UAC when not running as Administrator.
+
+        Without Administrator privileges, Windows 11 blocks CreateSyntheticPointerDevice
+        (PT_TOUCH / PT_PEN) and UIPI restricts InjectTouchInput when ScreenConnect
+        loses focus or touches elevated/system windows.
+        """
+        if not self.isVisible() or is_admin():
+            return
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle("建议以管理员权限运行")
+        box.setText("当前未以管理员身份运行，触控与手写笔注入在后台/失焦时会受限。")
+        box.setInformativeText(
+            "由于 Windows 11 安全机制（UIPI）：\n"
+            "• 普通权限下无法创建全局虚拟触摸屏与 Windows Ink 触控笔设备（CreateSyntheticPointerDevice）；\n"
+            "• 当 ScreenConnect 失去焦点、最小化，或触控系统任务栏/高权限窗口时，模拟触摸屏注入会被系统拦截。\n\n"
+            "是否立即以管理员身份重启 ScreenConnect？"
+        )
+        elevate_btn = box.addButton("以管理员身份重启（推荐）", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton("继续普通权限运行", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(elevate_btn)
+        box.exec()
+        if box.clickedButton() is elevate_btn:
+            if relaunch_as_admin():
+                self.quit_app()
+            else:
+                InfoBar.warning(
+                    "提权已取消",
+                    "未获得管理员权限，将继续以普通权限运行（后台/高权限窗口触控可能失效）。",
+                    duration=5000,
+                    parent=self,
+                )
+
     def _detect_leftover_vdd(self) -> None:
         try:
             from virtual_display import device

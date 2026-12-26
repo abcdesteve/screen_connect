@@ -63,6 +63,11 @@ class ShareController:
         self._android_editable_focus = False
         self._cursor_x = 0.0
         self._cursor_y = 0.0
+        self._left_down = False
+        self._down_norm: tuple[float, float] = (0.0, 0.0)
+        self._down_time: float = 0.0
+        self._dragging = False
+        self._drag_points: list[list[float]] = []
         self._last_rect_refresh = 0.0
         self._poll_stop = threading.Event()
         self._poll_thread: threading.Thread | None = None
@@ -130,6 +135,9 @@ class ShareController:
         self._tracker.stop()
         self._stop_session()
         self._on_tablet = False
+        self._left_down = False
+        self._dragging = False
+        self._drag_points.clear()
         self._android_editable_focus = False
         if self._on_ime_proxy_toggle:
             self._on_ime_proxy_toggle(False)
@@ -218,6 +226,9 @@ class ShareController:
         if pos is None:
             if self._on_tablet:
                 self._on_tablet = False
+                self._left_down = False
+                self._dragging = False
+                self._drag_points.clear()
                 log.info("share: cursor returned to PC (%.0f, %.0f)", x, y)
                 self._host.send_json({"t": "cross", "to": "pc"})
                 self._update_ime_proxy()
@@ -228,6 +239,9 @@ class ShareController:
         if self._point_hits_vdd_window(x, y):
             if self._on_tablet:
                 self._on_tablet = False
+                self._left_down = False
+                self._dragging = False
+                self._drag_points.clear()
                 log.info("share: cursor entered Windows app on VDD (%.0f, %.0f)", x, y)
                 self._host.send_json({"t": "cross", "to": "pc"})
                 self._update_ime_proxy()
@@ -243,16 +257,56 @@ class ShareController:
         nx, ny = pos
         if name == "move":
             self._host.send_json({"t": "vmouse", "x": nx, "y": ny})
-        elif name in ("ldown", "rdown", "mdown"):
-            self._host.send_json({
-                "t": "vclick", "x": nx, "y": ny, "down": True,
-                "btn": {"ldown": 0, "rdown": 2, "mdown": 1}[name],
-            })
-        elif name in ("lup", "rup", "mup"):
-            self._host.send_json({
-                "t": "vclick", "x": nx, "y": ny, "down": False,
-                "btn": {"lup": 0, "rup": 2, "mup": 1}[name],
-            })
+            if self._left_down:
+                dx0 = nx - self._down_norm[0]
+                dy0 = ny - self._down_norm[1]
+                if not self._dragging and (abs(dx0) > 0.012 or abs(dy0) > 0.012):
+                    self._dragging = True
+                if self._drag_points:
+                    lx, ly = self._drag_points[-1]
+                    if (abs(nx - lx) > 0.008 or abs(ny - ly) > 0.008) and len(self._drag_points) < 30:
+                        self._drag_points.append([round(nx, 4), round(ny, 4)])
+        elif name == "ldown":
+            self._left_down = True
+            self._dragging = False
+            self._down_norm = (nx, ny)
+            self._down_time = time.monotonic()
+            self._drag_points = [[round(nx, 4), round(ny, 4)]]
+            self._host.send_json({"t": "vmouse", "x": nx, "y": ny})
+        elif name == "lup":
+            if self._left_down:
+                dur_ms = int((time.monotonic() - self._down_time) * 1000)
+                x0, y0 = self._down_norm
+                pts = list(self._drag_points)
+                was_dragging = self._dragging or abs(nx - x0) > 0.012 or abs(ny - y0) > 0.012
+                self._left_down = False
+                self._dragging = False
+                self._drag_points.clear()
+                if was_dragging:
+                    end_pt = [round(nx, 4), round(ny, 4)]
+                    if not pts or pts[-1] != end_pt:
+                        pts.append(end_pt)
+                    self._host.send_json({
+                        "t": "vdrag",
+                        "x0": x0, "y0": y0,
+                        "x1": nx, "y1": ny,
+                        "points": pts,
+                        "durationMs": max(100, min(1200, dur_ms)),
+                    })
+                elif dur_ms >= 450:
+                    self._host.send_json({
+                        "t": "vlongpress",
+                        "x": nx, "y": ny,
+                        "durationMs": max(450, min(2000, dur_ms)),
+                    })
+                else:
+                    self._host.send_json({
+                        "t": "vclick", "x": nx, "y": ny, "down": True, "btn": 0,
+                    })
+        elif name == "rdown":
+            self._host.send_json({"t": "vnav", "action": "back"})
+        elif name == "mdown":
+            self._host.send_json({"t": "vnav", "action": "home"})
         elif name == "wheel":
             self._host.send_json({"t": "vwheel", "dy": delta})
 

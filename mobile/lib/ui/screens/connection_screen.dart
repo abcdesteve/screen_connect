@@ -102,7 +102,9 @@ class _ConnectionScreenState extends State<ConnectionScreen>
     setState(() => _checking = true);
     try {
       final r = await InputBridge.checkPermissions();
-      _permState['accessibility'] = r['accessibility'];
+      final a11yEnabled = r['accessibility'] == true;
+      final a11yBound = r['accessibilityBound'] == true;
+      _permState['accessibility'] = a11yEnabled && a11yBound;
       _permState['overlay'] = r['overlay'];
       _permState['imeEnabled'] = r['imeEnabled'];
     } catch (_) {

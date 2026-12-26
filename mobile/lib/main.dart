@@ -150,13 +150,19 @@ class Session extends ChangeNotifier with WidgetsBindingObserver {
           streamStage = ev['stage']?.toString() ?? '';
           notifyListeners();
         case 'stats':
+          final wasReady = streamReady;
+          final prevFps = liveFps;
           streamReady = true;
           liveFps = (ev['fps'] as num?)?.toInt() ?? liveFps;
           final nw = (ev['w'] as num?)?.toInt();
           final nh = (ev['h'] as num?)?.toInt();
+          var changed = !wasReady || liveFps != prevFps;
           if (nw != null && nh != null && (nw != videoW || nh != videoH)) {
             videoW = nw;
             videoH = nh;
+            changed = true;
+          }
+          if (changed) {
             notifyListeners();
           }
           if (connected) {
@@ -321,11 +327,25 @@ class Session extends ChangeNotifier with WidgetsBindingObserver {
 
       case 'vclick':
         if (data['down'] == true) {
-          InputBridge.press(
-            (data['x'] as num?)?.toDouble() ?? 0.0,
-            (data['y'] as num?)?.toDouble() ?? 0.0,
-          );
+          final btn = (data['btn'] as num?)?.toInt() ?? 0;
+          if (btn == 2) {
+            InputBridge.navAction('back');
+          } else if (btn == 1) {
+            InputBridge.navAction('home');
+          } else {
+            InputBridge.press(
+              (data['x'] as num?)?.toDouble() ?? 0.0,
+              (data['y'] as num?)?.toDouble() ?? 0.0,
+            );
+          }
         }
+
+      case 'vlongpress':
+        InputBridge.longPress(
+          (data['x'] as num?)?.toDouble() ?? 0.0,
+          (data['y'] as num?)?.toDouble() ?? 0.0,
+          durationMs: (data['durationMs'] as num?)?.toInt() ?? 600,
+        );
 
       case 'vdrag':
         InputBridge.drag(
@@ -333,6 +353,8 @@ class Session extends ChangeNotifier with WidgetsBindingObserver {
           (data['y0'] as num?)?.toDouble() ?? 0.0,
           (data['x1'] as num?)?.toDouble() ?? 0.0,
           (data['y1'] as num?)?.toDouble() ?? 0.0,
+          points: data['points'] as List<dynamic>?,
+          durationMs: (data['durationMs'] as num?)?.toInt() ?? 160,
         );
 
       case 'vwheel':
@@ -496,6 +518,7 @@ class Session extends ChangeNotifier with WidgetsBindingObserver {
     _activeStreamSpec = null;
     textureId = null;
     streamReady = false;
+    liveFps = 0;
     videoW = null;
     videoH = null;
     streamError = null;

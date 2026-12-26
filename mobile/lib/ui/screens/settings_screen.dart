@@ -97,20 +97,32 @@ class _SettingsScreenState extends State<SettingsScreen> {
                           const Text('编码格式'),
                           const Spacer(),
                           DropdownButton<String>(
-                            value: ['hevc', 'h264', 'av1'].contains(session.codec)
-                                ? session.codec
-                                : 'hevc',
+                            value: session.protocol == 'rdp'
+                                ? 'h264'
+                                : (['hevc', 'h264', 'av1'].contains(session.codec)
+                                    ? session.codec
+                                    : 'hevc'),
                             items: const [
                               DropdownMenuItem(value: 'hevc', child: Text('HEVC (H.265)')),
                               DropdownMenuItem(value: 'h264', child: Text('H.264 (AVC)')),
                               DropdownMenuItem(value: 'av1', child: Text('AV1')),
                             ],
-                            onChanged: (v) {
-                              if (v != null) session.pushStreamParams(newCodec: v);
-                            },
+                            onChanged: session.protocol == 'rdp'
+                                ? null
+                                : (v) {
+                                    if (v != null) session.pushStreamParams(newCodec: v);
+                                  },
                           ),
                         ],
                       ),
+                      if (session.protocol == 'rdp')
+                        Padding(
+                          padding: const EdgeInsets.only(bottom: 4),
+                          child: Text(
+                            '当前为 RDP 协议：MS-RDPEGFX 规范固定使用 H.264 硬件编码；如需 H.265/AV1 请切至 Moonlight。',
+                            style: Theme.of(context).textTheme.bodySmall,
+                          ),
+                        ),
                       const SizedBox(height: 8),
                       Text('码率: ${(session.bitrateKbps / 1000).toStringAsFixed(1)} Mbps'),
                       Slider(

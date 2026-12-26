@@ -27,7 +27,8 @@ class MyAccessibilityService : AccessibilityService() {
     override fun onServiceConnected() {
         super.onServiceConnected()
         AccessibilityServiceHelper.bind(this)
-        Log.i("SC.A11y", "AccessibilityService connected")
+        ScreenConnectInjector.get(this).onAccessibilityConnected()
+        Log.i("SC.A11y", "AccessibilityService connected (canPerformGestures)")
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -51,8 +52,10 @@ class MyAccessibilityService : AccessibilityService() {
     override fun onInterrupt() {}
 
     override fun onUnbind(intent: Intent?): Boolean {
+        ScreenConnectInjector.get(this).onAccessibilityDisconnected()
         AccessibilityServiceHelper.unbind()
         lastEditable = false
+        Log.w("SC.A11y", "AccessibilityService unbound")
         return super.onUnbind(intent)
     }
 }

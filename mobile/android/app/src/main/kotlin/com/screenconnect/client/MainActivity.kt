@@ -216,48 +216,70 @@ class MainActivity : FlutterActivity() {
             try {
                 when (call.method) {
                     "showCursor" -> {
-                        ScreenConnectInjector.get(this).showCursor(
+                        val ok = ScreenConnectInjector.get(this).showCursor(
                             call.argument<Double>("x") ?: 0.0,
                             call.argument<Double>("y") ?: 0.0,
                         )
-                        result.success(true)
+                        result.success(ok)
                     }
                     "hideCursor" -> {
                         ScreenConnectInjector.get(this).hideCursor()
                         result.success(true)
                     }
                     "showOverlay" -> {
-                        ScreenConnectInjector.get(this).showCursor(0.5, 0.5)
-                        result.success(true)
+                        val ok = ScreenConnectInjector.get(this).showCursor(0.5, 0.5)
+                        result.success(ok)
                     }
                     "tap" -> {
-                        ScreenConnectInjector.get(this).tap(
+                        val ok = ScreenConnectInjector.get(this).tap(
                             call.argument<Double>("x") ?: 0.0,
                             call.argument<Double>("y") ?: 0.0,
                         )
-                        result.success(true)
+                        result.success(ok)
+                    }
+                    "longPress" -> {
+                        val ok = ScreenConnectInjector.get(this).longPress(
+                            call.argument<Double>("x") ?: 0.0,
+                            call.argument<Double>("y") ?: 0.0,
+                            (call.argument<Number>("durationMs"))?.toLong() ?: 600L,
+                        )
+                        result.success(ok)
                     }
                     "drag" -> {
-                        ScreenConnectInjector.get(this).drag(
-                            call.argument<Double>("x0") ?: 0.0,
-                            call.argument<Double>("y0") ?: 0.0,
-                            call.argument<Double>("x1") ?: 0.0,
-                            call.argument<Double>("y1") ?: 0.0,
-                        )
-                        result.success(true)
+                        val dur = (call.argument<Number>("durationMs"))?.toLong() ?: 160L
+                        val rawPts = call.argument<List<*>>("points")
+                        val pts = rawPts?.mapNotNull { item ->
+                            val pair = item as? List<*> ?: return@mapNotNull null
+                            if (pair.size < 2) return@mapNotNull null
+                            val px = (pair[0] as? Number)?.toDouble() ?: return@mapNotNull null
+                            val py = (pair[1] as? Number)?.toDouble() ?: return@mapNotNull null
+                            px to py
+                        }
+                        val ok = if (pts != null && pts.size >= 2) {
+                            ScreenConnectInjector.get(this).dragPath(pts, dur)
+                        } else {
+                            ScreenConnectInjector.get(this).drag(
+                                call.argument<Double>("x0") ?: 0.0,
+                                call.argument<Double>("y0") ?: 0.0,
+                                call.argument<Double>("x1") ?: 0.0,
+                                call.argument<Double>("y1") ?: 0.0,
+                                dur,
+                            )
+                        }
+                        result.success(ok)
                     }
                     "scroll" -> {
-                        ScreenConnectInjector.get(this).scroll(call.argument<Int>("dy") ?: 0)
-                        result.success(true)
+                        val ok = ScreenConnectInjector.get(this).scroll(call.argument<Int>("dy") ?: 0)
+                        result.success(ok)
                     }
                     "scrollAt" -> {
-                        ScreenConnectInjector.get(this).scrollAt(
+                        val ok = ScreenConnectInjector.get(this).scrollAt(
                             call.argument<Double>("x") ?: 0.5,
                             call.argument<Double>("y") ?: 0.5,
                             call.argument<Double>("dx") ?: 0.0,
                             call.argument<Double>("dy") ?: 0.0,
                         )
-                        result.success(true)
+                        result.success(ok)
                     }
                     "nav" -> {
                         val ok = ScreenConnectInjector.get(this).navAction(
@@ -325,6 +347,7 @@ class MainActivity : FlutterActivity() {
 
     private fun checkSharePermissions(): Map<String, Boolean> = mapOf(
         "accessibility" to AccessibilityServiceHelper.isEnabled(this),
+        "accessibilityBound" to (AccessibilityServiceHelper.service != null),
         "overlay" to Settings.canDrawOverlays(this),
         "imeEnabled" to (Settings.Secure.getString(
             contentResolver, Settings.Secure.DEFAULT_INPUT_METHOD

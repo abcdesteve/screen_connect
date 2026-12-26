@@ -203,8 +203,22 @@ class InputBridge {
   }
 
   // ---- Share Mode PC -> Android Cursor / Gesture / IME Injection ----
-  static Future<void> showCursor(double x, double y) =>
-      _invoke(_injectChannel, 'showCursor', {'x': x, 'y': y});
+  static DateTime _lastInjectWarn = DateTime.fromMillisecondsSinceEpoch(0);
+
+  static void _warnInjectOnce(String msg) {
+    final now = DateTime.now();
+    if (now.difference(_lastInjectWarn).inSeconds >= 3) {
+      _lastInjectWarn = now;
+      AppLogger.instance.warn(_tag, 'inject', msg);
+    }
+  }
+
+  static Future<void> showCursor(double x, double y) async {
+    final ok = await _invoke(_injectChannel, 'showCursor', {'x': x, 'y': y});
+    if (ok == false) {
+      _warnInjectOnce('光标未显示：无障碍服务未绑定且未开启悬浮窗权限（请在系统设置中重新开关 ScreenConnect 无障碍）');
+    }
+  }
 
   static Future<void> hideCursor() => _invoke(_injectChannel, 'hideCursor');
 
@@ -212,11 +226,44 @@ class InputBridge {
 
   static Future<void> hideOverlay() => _invoke(_injectChannel, 'hideCursor');
 
-  static Future<void> press(double x, double y) =>
-      _invoke(_injectChannel, 'tap', {'x': x, 'y': y});
+  static Future<void> press(double x, double y) async {
+    final ok = await _invoke(_injectChannel, 'tap', {'x': x, 'y': y});
+    if (ok == false) {
+      _warnInjectOnce('点击未生效：无障碍服务未绑定，请关闭再重新开启 ScreenConnect 无障碍服务');
+    }
+  }
 
-  static Future<void> drag(double x0, double y0, double x1, double y1) =>
-      _invoke(_injectChannel, 'drag', {'x0': x0, 'y0': y0, 'x1': x1, 'y1': y1});
+  static Future<void> longPress(double x, double y, {int durationMs = 600}) async {
+    final ok = await _invoke(_injectChannel, 'longPress', {
+      'x': x,
+      'y': y,
+      'durationMs': durationMs,
+    });
+    if (ok == false) {
+      _warnInjectOnce('长按未生效：无障碍服务未绑定，请关闭再重新开启 ScreenConnect 无障碍服务');
+    }
+  }
+
+  static Future<void> drag(
+    double x0,
+    double y0,
+    double x1,
+    double y1, {
+    List<dynamic>? points,
+    int durationMs = 160,
+  }) async {
+    final ok = await _invoke(_injectChannel, 'drag', {
+      'x0': x0,
+      'y0': y0,
+      'x1': x1,
+      'y1': y1,
+      'durationMs': durationMs,
+      if (points != null && points.length >= 2) 'points': points,
+    });
+    if (ok == false) {
+      _warnInjectOnce('拖拽未生效：无障碍服务未绑定，请关闭再重新开启 ScreenConnect 无障碍服务');
+    }
+  }
 
   static Future<void> scroll(int dy) =>
       _invoke(_injectChannel, 'scroll', {'dy': dy});

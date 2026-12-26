@@ -12,6 +12,9 @@ from __future__ import annotations
 
 import ctypes
 import logging
+import os
+import subprocess
+import sys
 import threading
 import time
 from ctypes import (
@@ -51,7 +54,30 @@ def _mark_injected() -> None:
         _INJECT_LAST = time.monotonic()
 
 
-# ---------------- DPI ----------------
+# ---------------- DPI & Elevation ----------------
+def is_admin() -> bool:
+    """Return True if the current Windows process runs with Administrator privileges."""
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
+def relaunch_as_admin() -> bool:
+    """Trigger Windows UAC to relaunch the current Python script as Administrator."""
+    try:
+        script = os.path.abspath(sys.argv[0])
+        params = subprocess.list2cmdline([script, *sys.argv[1:]])
+        cwd = os.getcwd()
+        ret = ctypes.windll.shell32.ShellExecuteW(
+            None, "runas", sys.executable, params, cwd, 1
+        )
+        return int(ret) > 32
+    except Exception as exc:
+        log.error("relaunch_as_admin failed: %s", exc)
+        return False
+
+
 def set_dpi_aware() -> None:
     try:
         # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
@@ -546,6 +572,7 @@ class PenInjector:
         self._next_win_id = 1
         self._pen_down = False
         self._mouse_buttons: dict[int, int] = {}
+        self._last_uipi_warn = 0.0
 
         if _HAS_SYNTHETIC:
             h_touch = user32.CreateSyntheticPointerDevice(
@@ -702,8 +729,17 @@ class PenInjector:
             ok = bool(user32.InjectTouchInput(len(touch_infos), byref(arr)))
             if not ok:
                 err = ctypes.get_last_error()
-                log.warning("InjectTouchInput(PT_TOUCH) failed (n=%d, err=%d)",
-                            len(touch_infos), err)
+                if err == 5:
+                    now = time.monotonic()
+                    if now - self._last_uipi_warn >= 5.0:
+                        self._last_uipi_warn = now
+                        log.warning(
+                            "InjectTouchInput(PT_TOUCH) blocked by Windows UIPI (err=5): "
+                            "run ScreenConnect as Administrator for global/background touch injection"
+                        )
+                else:
+                    log.warning("InjectTouchInput(PT_TOUCH) failed (n=%d, err=%d)",
+                                len(touch_infos), err)
                 self._active_fingers.clear()
 
         for aid in to_remove:

@@ -67,9 +67,11 @@ class SettingsPage(QWidget):
         self.protocol_combo = ComboBox(proto_card)
         self.protocol_combo.addItem("RDP 协议（FreeRDP / IronRDP · 推荐有线免配对）", userData=StreamProtocol.RDP.value)
         self.protocol_combo.addItem("Moonlight 协议（Sunshine / Apollo · 高帧率低延迟）", userData=StreamProtocol.MOONLIGHT.value)
+        self.protocol_combo.currentIndexChanged.connect(self._sync_codec_ui)
         pl.addWidget(self.protocol_combo)
 
-        pl.addWidget(BodyLabel("视频编码格式（Moonlight 支持 HEVC/H.264/AV1；RDP 自动使用 EGFX H.264 硬件编码）", proto_card))
+        self.codec_hint_label = BodyLabel("视频编码格式", proto_card)
+        pl.addWidget(self.codec_hint_label)
         self.codec_combo = ComboBox(proto_card)
         self.codec_combo.addItem("HEVC (H.265 · 推荐)", userData="hevc")
         self.codec_combo.addItem("H.264 (AVC · 最佳兼容)", userData="h264")
@@ -255,10 +257,29 @@ class SettingsPage(QWidget):
         self.extend_h_spin.setValue(s.extend_h)
         self.extend_hz_spin.setValue(s.extend_hz)
         self.auto_reconnect.setChecked(s.auto_reconnect)
+        self._sync_codec_ui()
+
+    def _sync_codec_ui(self) -> None:
+        """RDP (MS-RDPEGFX AVC420) only supports H.264 by protocol spec;
+        HEVC (H.265) / AV1 selection applies to Moonlight only."""
+        proto = self.protocol_combo.currentData() or StreamProtocol.RDP.value
+        is_rdp = proto == StreamProtocol.RDP.value
+        self.codec_combo.setEnabled(not is_rdp)
+        if is_rdp:
+            self._select_combo_data(self.codec_combo, "h264")
+            self.codec_hint_label.setText(
+                "视频编码格式（当前为 RDP：MS-RDPEGFX 规范仅支持 H.264；如需 H.265/AV1 请切至 Moonlight）"
+            )
+        else:
+            self._select_combo_data(self.codec_combo, self._win.settings.codec or "hevc")
+            self.codec_hint_label.setText(
+                "视频编码格式（Moonlight 生效：支持 HEVC / H.264 / AV1）"
+            )
 
     def read_settings(self, s: Settings) -> None:
         s.protocol = self.protocol_combo.currentData() or StreamProtocol.RDP.value
-        s.codec = self.codec_combo.currentData() or "hevc"
+        if self.codec_combo.isEnabled():
+            s.codec = self.codec_combo.currentData() or "hevc"
         s.fps = self.fps_spin.value()
         s.bitrate_kbps = int(round(self.bitrate_spin.value() * 1000))
         s.scale = self.scale_slider.value() / 100.0
