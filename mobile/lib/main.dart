@@ -199,10 +199,10 @@ class Session extends ChangeNotifier with WidgetsBindingObserver {
       }
     });
 
-    // 5. Android editable text focus -> PC (keyboard routing in Share Mode)
-    InputBridge.bindFocusChannel((editable) {
+    // 5. Android editable text focus + current text -> PC (keyboard routing in Share Mode)
+    InputBridge.bindFocusChannel((editable, text) {
       if (connected && mode == ConnectMode.share) {
-        ws.sendJson({'t': 'focus', 'editable': editable});
+        ws.sendJson({'t': 'focus', 'editable': editable, 'text': text});
       }
     });
 

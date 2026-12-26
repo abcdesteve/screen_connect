@@ -20,7 +20,7 @@ log = logging.getLogger("screenconnect.share")
 user32 = ctypes.windll.user32
 _VDD_HZ = 60
 
-# Map Windows virtual key names -> Android KeyEvent keycodes (for ADB native IME)
+# Map Windows virtual key names -> Android KeyEvent keycodes (for native Android IME!)
 _VK_TO_AKEYCODE: dict[str, int] = {
     "Enter": 66,
     "Backspace": 67,
@@ -34,7 +34,21 @@ _VK_TO_AKEYCODE: dict[str, int] = {
     "ArrowRight": 22,
     "Home": 122,
     "End": 123,
+    ",": 55,
+    ".": 56,
+    "-": 69,
+    "=": 70,
+    "[": 71,
+    "]": 72,
+    "\\": 73,
+    ";": 74,
+    "'": 75,
+    "/": 76,
 }
+for _i, _ch in enumerate("ABCDEFGHIJKLMNOPQRSTUVWXYZ"):
+    _VK_TO_AKEYCODE[f"Key{_ch}"] = 29 + _i  # KEYCODE_A = 29 .. KEYCODE_Z = 54
+for _i in range(10):
+    _VK_TO_AKEYCODE[f"Digit{_i}"] = 7 + _i  # KEYCODE_0 = 7 .. KEYCODE_9 = 16
 
 
 class _POINT(ctypes.Structure):
@@ -61,6 +75,7 @@ class ShareController:
         self._vdd_monitor = -1
         self._on_tablet = False
         self._android_editable_focus = False
+        self._android_focus_text = ""
         self._cursor_x = 0.0
         self._cursor_y = 0.0
         self._left_down = False
@@ -139,8 +154,9 @@ class ShareController:
         self._dragging = False
         self._drag_points.clear()
         self._android_editable_focus = False
+        self._android_focus_text = ""
         if self._on_ime_proxy_toggle:
-            self._on_ime_proxy_toggle(False)
+            self._on_ime_proxy_toggle(False, "")
 
     def _start_cursor_poller(self) -> None:
         """60Hz GetCursorPos safety poller so cursor crossover works reliably even
@@ -197,9 +213,10 @@ class ShareController:
             self.enter(w, h, rotation or 0)
 
     # ---- Android input focus + floating window reverse input ----------------
-    def on_android_focus(self, editable: bool) -> None:
-        """Android AccessibilityService reports whether an Android input field is focused."""
+    def on_android_focus(self, editable: bool, text: str = "") -> None:
+        """Android AccessibilityService reports editable focus state and current field text."""
         self._android_editable_focus = editable
+        self._android_focus_text = text if editable else ""
         self._update_ime_proxy()
 
     def on_share_window_input(self, data: dict) -> None:
@@ -315,14 +332,16 @@ class ShareController:
         if not (self._on_tablet or self._android_editable_focus):
             return
         if self._settings.ime_mode == ImeMode.WINDOWS.value:
-            # Windows IME Proxy bar handles Chinese composition & calls send_committed_text()
+            # Windows top-center IME bar handles composition & calls send_committed_text()
             return
-        # Android IME mode: send via WebSocket (`vkey`) to ScreenConnectImeService;
-        # for special keys without text, also inject native keycode if ADB is connected.
-        if not text and name in _VK_TO_AKEYCODE:
-            serial = self._get_adb_serial() if self._get_adb_serial else None
-            if serial:
-                inject_android_keycode(serial, _VK_TO_AKEYCODE[name])
+        # Android IME mode: keep user's native Android keyboard (Gboard/Sogou/Baidu)!
+        # Send real hardware Android KeyEvents via fast persistent ADB shell pipe so
+        # Android's own pinyin IME composes natively; fall back to Accessibility text
+        # injection over WebSocket when ADB is unavailable (WiFi-only).
+        serial = self._get_adb_serial() if self._get_adb_serial else None
+        kc = _VK_TO_AKEYCODE.get(name)
+        if serial and kc is not None:
+            if inject_android_keycode(serial, kc):
                 return
         self._host.send_json({"t": "vkey", "name": name, "text": text, "down": down})
 
@@ -347,7 +366,7 @@ class ShareController:
             and self._settings.ime_mode == ImeMode.WINDOWS.value
             and (self._on_tablet or self._android_editable_focus)
         )
-        self._on_ime_proxy_toggle(should_show)
+        self._on_ime_proxy_toggle(should_show, self._android_focus_text)
 
     def _point_hits_vdd_window(self, x: float, y: float) -> bool:
         with self._tracker._lock:

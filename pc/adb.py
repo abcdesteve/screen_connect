@@ -140,10 +140,65 @@ def push_file(serial: str, local_path: str, remote_path: str) -> bool:
     return r is not None and r.returncode == 0
 
 
+import threading
+
+
+class _AdbShellKeyPipe:
+    """Persistent `adb -s <serial> shell` pipe for low-latency (<15ms) hardware key injection."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._serial: str = ""
+        self._proc: subprocess.Popen | None = None
+
+    def send_keycode(self, serial: str, keycode: int) -> bool:
+        exe = find_adb()
+        if not exe or not serial:
+            return False
+        with self._lock:
+            if self._proc is None or self._proc.poll() is not None or self._serial != serial:
+                self._close_locked()
+                try:
+                    self._proc = subprocess.Popen(
+                        [exe, "-s", serial, "shell"],
+                        stdin=subprocess.PIPE,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        text=True,
+                        bufsize=1,
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    )
+                    self._serial = serial
+                except Exception as exc:
+                    log.debug("adb shell key pipe open failed: %s", exc)
+                    self._proc = None
+                    return False
+            try:
+                assert self._proc.stdin is not None
+                self._proc.stdin.write(f"input keyevent {int(keycode)}\n")
+                self._proc.stdin.flush()
+                return True
+            except Exception as exc:
+                log.debug("adb shell key pipe write failed: %s", exc)
+                self._close_locked()
+                return False
+
+    def _close_locked(self) -> None:
+        proc, self._proc = self._proc, None
+        self._serial = ""
+        if proc is not None:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+
+
+_KEY_PIPE = _AdbShellKeyPipe()
+
+
 def inject_android_keycode(serial: str, keycode: int) -> bool:
     """Inject a real hardware KeyEvent into Android (drives native Android IME!)."""
-    r = run_adb(["shell", "input", "keyevent", str(keycode)], serial=serial, timeout=3.0)
-    return r is not None and r.returncode == 0
+    return _KEY_PIPE.send_keycode(serial, keycode)
 
 
 def get_device_resolution(serial: str) -> tuple[int, int] | None:

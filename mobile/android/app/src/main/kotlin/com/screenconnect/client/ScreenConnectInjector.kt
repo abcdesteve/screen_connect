@@ -367,9 +367,17 @@ class ScreenConnectInjector(context: Context) {
         return service.performGlobalAction(code)
     }
 
-    fun commitText(text: String) = ScreenConnectImeService.commitPending(text)
-    fun sendSpecialKey(name: String) = ScreenConnectImeService.sendSpecialKey(name)
-    fun imeAction(action: Int) = ScreenConnectImeService.performAction(action)
+    fun commitText(text: String): Boolean {
+        if (ScreenConnectImeService.commitIfActive(text)) return true
+        return MyAccessibilityService.injectTextViaAccessibility(text)
+    }
+
+    fun sendSpecialKey(name: String): Boolean {
+        if (ScreenConnectImeService.sendSpecialKeyIfActive(name)) return true
+        return MyAccessibilityService.sendSpecialKeyViaAccessibility(name)
+    }
+
+    fun imeAction(action: Int): Boolean = ScreenConnectImeService.performActionIfActive(action)
 
     private data class Quad<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
 }

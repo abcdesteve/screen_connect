@@ -118,11 +118,16 @@ class MainActivity : FlutterActivity() {
             }
         }
 
-        // Android editable focus detection -> PC
+        // Android editable focus & current text -> PC
         focusChannel = MethodChannel(messenger, "screenconnect/focus")
-        MyAccessibilityService.focusListener = { editable ->
+        MyAccessibilityService.focusListener = { editable, text ->
             runOnUiThread {
-                runCatching { focusChannel?.invokeMethod("changed", mapOf("editable" to editable)) }
+                runCatching {
+                    focusChannel?.invokeMethod(
+                        "changed",
+                        mapOf("editable" to editable, "text" to text),
+                    )
+                }
             }
         }
 
@@ -350,7 +355,7 @@ class MainActivity : FlutterActivity() {
         "accessibilityBound" to (AccessibilityServiceHelper.service != null),
         "overlay" to Settings.canDrawOverlays(this),
         "imeEnabled" to (Settings.Secure.getString(
-            contentResolver, Settings.Secure.DEFAULT_INPUT_METHOD
+            contentResolver, Settings.Secure.ENABLED_INPUT_METHODS
         )?.contains("com.screenconnect.client") == true),
     )
 

@@ -162,11 +162,12 @@ class InputBridge {
     } catch (_) {}
   }
 
-  // ---- Android Input Focus Detection ----
-  static void bindFocusChannel(void Function(bool editable) onFocus) {
+  // ---- Android Input Focus & Live Text Detection ----
+  static void bindFocusChannel(void Function(bool editable, String text) onFocus) {
     _focusChannel.setMethodCallHandler((MethodCall call) async {
       if (call.method == 'changed' && call.arguments is Map) {
-        onFocus((call.arguments as Map)['editable'] == true);
+        final args = call.arguments as Map;
+        onFocus(args['editable'] == true, args['text']?.toString() ?? '');
       }
     });
   }

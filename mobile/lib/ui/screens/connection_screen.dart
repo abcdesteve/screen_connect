@@ -148,13 +148,6 @@ class _ConnectionScreenState extends State<ConnectionScreen>
         open: InputBridge.openOverlay,
       ));
     }
-    if (!imeEnabled) {
-      missing.add((
-        title: 'ScreenConnect 输入法',
-        impact: 'PC 键盘在共享模式下无法直接向安卓输入框键入中文与文本',
-        open: InputBridge.openIme,
-      ));
-    }
     if (mounted && session.mode == ConnectMode.share) {
       setState(() {
         _shareUnavailable = missing.map((m) => '${m.title}：${m.impact}').toList();
@@ -691,11 +684,11 @@ class _PermissionsCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final items = <(String, IconData, bool?, VoidCallback)>[
-      ('无障碍服务（鼠标穿透与焦点检测）', Icons.accessibility_new, state['accessibility'],
+      ('无障碍服务（鼠标穿透、焦点检测与文字注入）', Icons.accessibility_new, state['accessibility'],
           () => InputBridge.openAccessibility()),
       ('悬浮窗权限（共享模式 Win 窗口悬浮展示）', Icons.layers, state['overlay'],
           () => InputBridge.openOverlay()),
-      ('输入法（共享模式 PC 键盘直输）', Icons.keyboard, state['imeEnabled'],
+      ('可选：激活备用输入法（正常使用请保持手机默认输入法）', Icons.keyboard, state['imeEnabled'],
           () => InputBridge.openIme()),
     ];
     return Card(

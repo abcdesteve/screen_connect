@@ -178,6 +178,37 @@ class RdpHostManager:
                     log.warning("RDP dynamic rect update failed: %s", exc)
             return False
 
+    def update_stream_params(
+        self,
+        fps: int | None = None,
+        bitrate_kbps: int | None = None,
+        scale: float | None = None,
+    ) -> bool:
+        """Hot-update IronRDP FPS / bitrate / scale via stdin JSON without restarting."""
+        with self._lock:
+            if self._proc is None or self._proc.poll() is not None:
+                return False
+            if self._active_backend != RdpBackend.IRONRDP.value or not self._proc.stdin:
+                return False
+            cmds: list[dict] = []
+            if fps is not None:
+                cmds.append({"cmd": "set_fps", "fps": max(10, min(120, int(fps)))})
+            if bitrate_kbps is not None:
+                cmds.append({"cmd": "set_bitrate", "bitrate_kbps": max(1000, min(80000, int(bitrate_kbps)))})
+            if scale is not None:
+                cmds.append({"cmd": "set_scale", "scale": round(max(0.25, min(1.0, float(scale))), 2)})
+            if not cmds:
+                return True
+            try:
+                for c in cmds:
+                    self._proc.stdin.write(json.dumps(c) + "\n")
+                self._proc.stdin.flush()
+                log.info("RDP host stream params hot-updated: %s", cmds)
+                return True
+            except OSError as exc:
+                log.warning("RDP hot param update failed: %s", exc)
+                return False
+
     def stop(self) -> None:
         with self._lock:
             self._stop_locked()

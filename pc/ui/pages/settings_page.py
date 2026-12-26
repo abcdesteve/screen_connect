@@ -1,45 +1,27 @@
-"""Settings page: RDP & Moonlight dual-protocol parameters, bitrate/fps/codec,
-IME mode, phone mirror options, and persistent JSON saving.
+"""Settings page: global & advanced defaults (virtual display fallback resolution,
+auto-reconnect). Concrete per-protocol settings (RDP / Moonlight / scrcpy / Share IME)
+live directly on the Home page (`ConnPage`) right beneath the Mode switcher.
 """
 from __future__ import annotations
 
-import threading
-
-from PySide6.QtCore import QObject, Qt, Signal
 from PySide6.QtWidgets import QHBoxLayout, QScrollArea, QVBoxLayout, QWidget
 from qfluentwidgets import (
     BodyLabel,
     CardWidget,
-    ComboBox,
     CompactSpinBox,
-    DoubleSpinBox,
     InfoBar,
-    LineEdit,
-    PasswordLineEdit,
     PrimaryPushButton,
-    PushButton,
-    Slider,
-    SpinBox,
     StrongBodyLabel,
     SwitchButton,
 )
 
 from config import Settings
-from models import ImeMode, RdpBackend, StreamProtocol
-
-
-class _DownloadRelay(QObject):
-    progress = Signal(str)
-    finished = Signal(bool, str)
 
 
 class SettingsPage(QWidget):
     def __init__(self, win) -> None:
         super().__init__()
         self._win = win
-        self._dl_relay = _DownloadRelay(self)
-        self._dl_relay.progress.connect(self._on_dl_progress)
-        self._dl_relay.finished.connect(self._on_dl_finished)
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -54,149 +36,38 @@ class SettingsPage(QWidget):
         scroll.setWidget(content)
         outer.addWidget(scroll)
 
-        layout.addWidget(StrongBodyLabel("串流与协同设置", content))
+        layout.addWidget(StrongBodyLabel("通用与高级设置", content))
 
-        # ---------- Card 1: Dual Streaming Protocol & Quality ----------
-        proto_card = CardWidget(content)
-        pl = QVBoxLayout(proto_card)
-        pl.setContentsMargins(16, 14, 16, 14)
-        pl.setSpacing(10)
-        pl.addWidget(StrongBodyLabel("串流协议与画质参数（电脑镜像 / 拓展）", proto_card))
+        # Info card pointing to Home page for per-protocol settings
+        tip_card = CardWidget(content)
+        tl = QVBoxLayout(tip_card)
+        tl.setContentsMargins(16, 14, 16, 14)
+        tl.setSpacing(6)
+        tl.addWidget(StrongBodyLabel("协议参数已整合至「设备连接」首页", tip_card))
+        tip_lbl = BodyLabel(
+            "RDP（引擎/端口/账密/帧率/码率）、Moonlight（Sunshine/PIN/编码格式）、"
+            "手机镜像（scrcpy/选应用投屏码率）以及共享模式 IME 方案，"
+            "均已移至首页模式切换栏下方，按当前模式自动展示并在运行中自动锁定不可热改项。",
+            tip_card,
+        )
+        tip_lbl.setWordWrap(True)
+        tl.addWidget(tip_lbl)
+        layout.addWidget(tip_card)
 
-        pl.addWidget(BodyLabel("串流协议（RDP / Moonlight 双协议）", proto_card))
-        self.protocol_combo = ComboBox(proto_card)
-        self.protocol_combo.addItem("RDP 协议（FreeRDP / IronRDP · 推荐有线免配对）", userData=StreamProtocol.RDP.value)
-        self.protocol_combo.addItem("Moonlight 协议（Sunshine / Apollo · 高帧率低延迟）", userData=StreamProtocol.MOONLIGHT.value)
-        self.protocol_combo.currentIndexChanged.connect(self._sync_codec_ui)
-        pl.addWidget(self.protocol_combo)
-
-        self.codec_hint_label = BodyLabel("视频编码格式", proto_card)
-        pl.addWidget(self.codec_hint_label)
-        self.codec_combo = ComboBox(proto_card)
-        self.codec_combo.addItem("HEVC (H.265 · 推荐)", userData="hevc")
-        self.codec_combo.addItem("H.264 (AVC · 最佳兼容)", userData="h264")
-        self.codec_combo.addItem("AV1 (需硬件支持)", userData="av1")
-        pl.addWidget(self.codec_combo)
-
-        fps_row = QHBoxLayout()
-        fps_row.addWidget(BodyLabel("帧率 (10–120 FPS):", proto_card))
-        self.fps_spin = SpinBox(proto_card)
-        self.fps_spin.setRange(10, 120)
-        fps_row.addWidget(self.fps_spin)
-        pl.addLayout(fps_row)
-
-        br_row = QHBoxLayout()
-        br_row.addWidget(BodyLabel("码率 (1.0–80.0 Mbps):", proto_card))
-        self.bitrate_spin = DoubleSpinBox(proto_card)
-        self.bitrate_spin.setRange(1.0, 80.0)
-        self.bitrate_spin.setDecimals(1)
-        self.bitrate_spin.setSingleStep(1.0)
-        br_row.addWidget(self.bitrate_spin)
-        pl.addLayout(br_row)
-
-        pl.addWidget(BodyLabel("画面缩放比例", proto_card))
-        scale_row = QHBoxLayout()
-        self.scale_slider = Slider(Qt.Orientation.Horizontal, proto_card)
-        self.scale_slider.setRange(25, 100)
-        self.scale_label = StrongBodyLabel("100%", proto_card)
-        self.scale_slider.valueChanged.connect(lambda v: self.scale_label.setText(f"{v}%"))
-        scale_row.addWidget(self.scale_slider, 1)
-        scale_row.addWidget(self.scale_label)
-        pl.addLayout(scale_row)
-        layout.addWidget(proto_card)
-
-        # ---------- Card 2: RDP Protocol Settings ----------
-        rdp_card = CardWidget(content)
-        rl = QVBoxLayout(rdp_card)
-        rl.setContentsMargins(16, 14, 16, 14)
-        rl.setSpacing(8)
-        rl.addWidget(StrongBodyLabel("RDP 协议配置", rdp_card))
-
-        rl.addWidget(BodyLabel("RDP 服务端引擎", rdp_card))
-        self.rdp_backend_combo = ComboBox(rdp_card)
-        self.rdp_backend_combo.addItem("内置 IronRDP Server（免锁屏 · 支持家庭版与虚拟屏）", userData=RdpBackend.IRONRDP.value)
-        self.rdp_backend_combo.addItem("FreeRDP Shadow（wfreerdp-shadow-cli）", userData=RdpBackend.FREERDP_SHADOW.value)
-        self.rdp_backend_combo.addItem("Windows 原生远程桌面（:3389 · 仅专业版）", userData=RdpBackend.WINDOWS_RDP.value)
-        rl.addWidget(self.rdp_backend_combo)
-
-        rp_row = QHBoxLayout()
-        rp_row.addWidget(BodyLabel("RDP 端口:", rdp_card))
-        self.rdp_port_spin = SpinBox(rdp_card)
-        self.rdp_port_spin.setRange(1024, 65535)
-        rp_row.addWidget(self.rdp_port_spin)
-        rl.addLayout(rp_row)
-
-        cred_row = QHBoxLayout()
-        self.rdp_user_edit = LineEdit(rdp_card)
-        self.rdp_user_edit.setPlaceholderText("RDP 用户名")
-        self.rdp_pass_edit = PasswordLineEdit(rdp_card)
-        self.rdp_pass_edit.setPlaceholderText("RDP 密码")
-        cred_row.addWidget(self.rdp_user_edit, 1)
-        cred_row.addWidget(self.rdp_pass_edit, 1)
-        rl.addLayout(cred_row)
-
-        self.rdp_status_label = BodyLabel("状态: 检测中…", rdp_card)
-        rl.addWidget(self.rdp_status_label)
-        layout.addWidget(rdp_card)
-
-        # ---------- Card 3: Moonlight (Sunshine / Apollo) Settings ----------
-        ml_card = CardWidget(content)
-        mll = QVBoxLayout(ml_card)
-        mll.setContentsMargins(16, 14, 16, 14)
-        mll.setSpacing(8)
-        mll.addWidget(StrongBodyLabel("Moonlight 协议配置（Sunshine / Apollo）", ml_card))
-
-        self.ml_status_label = BodyLabel("状态: 检测中…", ml_card)
-        mll.addWidget(self.ml_status_label)
-
-        ml_btn_row = QHBoxLayout()
-        self.ml_download_btn = PrimaryPushButton("一键下载 Sunshine 便携版", ml_card)
-        self.ml_download_btn.clicked.connect(self._download_sunshine)
-        self.ml_refresh_btn = PushButton("刷新状态", ml_card)
-        self.ml_refresh_btn.clicked.connect(self.refresh_backend_status)
-        ml_btn_row.addWidget(self.ml_download_btn)
-        ml_btn_row.addWidget(self.ml_refresh_btn)
-        mll.addLayout(ml_btn_row)
-
-        pin_row = QHBoxLayout()
-        self.ml_pin_edit = LineEdit(ml_card)
-        self.ml_pin_edit.setPlaceholderText("输入安卓端显示的 4 位配对 PIN")
-        self.ml_pin_btn = PushButton("完成配对", ml_card)
-        self.ml_pin_btn.clicked.connect(self._submit_moonlight_pin)
-        pin_row.addWidget(self.ml_pin_edit, 1)
-        pin_row.addWidget(self.ml_pin_btn)
-        mll.addLayout(pin_row)
-        layout.addWidget(ml_card)
-
-        # ---------- Card 4: Share IME, Phone Mirror & Virtual Display ----------
+        # Global settings card
         misc_card = CardWidget(content)
         sl = QVBoxLayout(misc_card)
         sl.setContentsMargins(16, 14, 16, 14)
         sl.setSpacing(10)
-        sl.addWidget(StrongBodyLabel("输入法、手机镜像与虚拟屏", misc_card))
+        sl.addWidget(StrongBodyLabel("虚拟屏兜底分辨率与连接行为", misc_card))
 
-        sl.addWidget(BodyLabel("共享模式中文输入方案 (IME)", misc_card))
-        self.ime_combo = ComboBox(misc_card)
-        self.ime_combo.addItem("安卓端输入法（推荐 · ADB/IME 直注入）", userData=ImeMode.ANDROID.value)
-        self.ime_combo.addItem("Windows 端输入法（PC 主屏显示可见输入条）", userData=ImeMode.WINDOWS.value)
-        sl.addWidget(self.ime_combo)
-
-        sl.addWidget(BodyLabel("手机镜像投屏方式", misc_card))
-        self.pm_source_combo = ComboBox(misc_card)
-        self.pm_source_combo.addItem("自动（有 ADB 用 scrcpy，无线自动用原生选应用投屏）", userData="auto")
-        self.pm_source_combo.addItem("scrcpy（ADB 整屏投屏 · 免弹窗低延迟）", userData="scrcpy")
-        self.pm_source_combo.addItem("安卓原生投屏（Android 14+ 支持选择单个应用 / 无线免 ADB）", userData="android_cast")
-        sl.addWidget(self.pm_source_combo)
-
-        pm_row = QHBoxLayout()
-        pm_row.addWidget(BodyLabel("手机镜像码率 (Mbps):", misc_card))
-        self.pm_bitrate_spin = SpinBox(misc_card)
-        self.pm_bitrate_spin.setRange(1, 30)
-        pm_row.addWidget(self.pm_bitrate_spin)
-        pm_row.addWidget(BodyLabel("默认置顶:", misc_card))
-        self.pm_top_switch = SwitchButton(misc_card)
-        pm_row.addWidget(self.pm_top_switch)
-        sl.addLayout(pm_row)
+        self.lock_lbl = BodyLabel(
+            "拓展/共享运行中已锁定虚拟屏默认分辨率（切回「关闭」模式后可修改）",
+            misc_card,
+        )
+        self.lock_lbl.setStyleSheet("color: #d97706; font-weight: 600;")
+        self.lock_lbl.setVisible(False)
+        sl.addWidget(self.lock_lbl)
 
         sl.addWidget(BodyLabel("拓展虚拟屏默认分辨率（未读取到安卓尺寸时使用）", misc_card))
         res_row = QHBoxLayout()
@@ -222,142 +93,37 @@ class SettingsPage(QWidget):
         ar_row.addStretch(1)
         sl.addLayout(ar_row)
 
-        self.apply_btn = PrimaryPushButton("保存并同步参数到安卓端", misc_card)
+        self.apply_btn = PrimaryPushButton("保存通用设置", misc_card)
         self.apply_btn.clicked.connect(self._on_apply)
         sl.addWidget(self.apply_btn)
         layout.addWidget(misc_card)
 
         layout.addStretch(1)
         self.load_from_settings(self._win.settings)
-        self.refresh_backend_status()
-
-    # ---- settings binding ---------------------------------------------------
-    @staticmethod
-    def _select_combo_data(combo: ComboBox, value: str) -> None:
-        for i in range(combo.count()):
-            if combo.itemData(i) == value:
-                combo.setCurrentIndex(i)
-                return
 
     def load_from_settings(self, s: Settings) -> None:
-        self._select_combo_data(self.protocol_combo, s.protocol)
-        self._select_combo_data(self.codec_combo, s.codec)
-        self.fps_spin.setValue(s.fps)
-        self.bitrate_spin.setValue(s.bitrate_kbps / 1000.0)
-        self.scale_slider.setValue(int(round(s.scale * 100)))
-        self._select_combo_data(self.rdp_backend_combo, s.rdp_backend)
-        self.rdp_port_spin.setValue(s.rdp_port)
-        self.rdp_user_edit.setText(s.rdp_username)
-        self.rdp_pass_edit.setText(s.rdp_password)
-        self._select_combo_data(self.ime_combo, s.ime_mode)
-        self._select_combo_data(self.pm_source_combo, s.phone_mirror_source)
-        self.pm_bitrate_spin.setValue(s.phone_mirror_bitrate_mbps)
-        self.pm_top_switch.setChecked(s.phone_mirror_always_on_top)
         self.extend_w_spin.setValue(s.extend_w)
         self.extend_h_spin.setValue(s.extend_h)
         self.extend_hz_spin.setValue(s.extend_hz)
         self.auto_reconnect.setChecked(s.auto_reconnect)
-        self._sync_codec_ui()
 
-    def _sync_codec_ui(self) -> None:
-        """RDP (MS-RDPEGFX AVC420) only supports H.264 by protocol spec;
-        HEVC (H.265) / AV1 selection applies to Moonlight only."""
-        proto = self.protocol_combo.currentData() or StreamProtocol.RDP.value
-        is_rdp = proto == StreamProtocol.RDP.value
-        self.codec_combo.setEnabled(not is_rdp)
-        if is_rdp:
-            self._select_combo_data(self.codec_combo, "h264")
-            self.codec_hint_label.setText(
-                "视频编码格式（当前为 RDP：MS-RDPEGFX 规范仅支持 H.264；如需 H.265/AV1 请切至 Moonlight）"
-            )
-        else:
-            self._select_combo_data(self.codec_combo, self._win.settings.codec or "hevc")
-            self.codec_hint_label.setText(
-                "视频编码格式（Moonlight 生效：支持 HEVC / H.264 / AV1）"
-            )
-
-    def read_settings(self, s: Settings) -> None:
-        s.protocol = self.protocol_combo.currentData() or StreamProtocol.RDP.value
-        if self.codec_combo.isEnabled():
-            s.codec = self.codec_combo.currentData() or "hevc"
-        s.fps = self.fps_spin.value()
-        s.bitrate_kbps = int(round(self.bitrate_spin.value() * 1000))
-        s.scale = self.scale_slider.value() / 100.0
-        s.rdp_backend = self.rdp_backend_combo.currentData() or RdpBackend.IRONRDP.value
-        s.rdp_port = self.rdp_port_spin.value()
-        s.rdp_username = self.rdp_user_edit.text().strip() or "screenconnect"
-        s.rdp_password = self.rdp_pass_edit.text() or "screenconnect"
-        s.ime_mode = self.ime_combo.currentData() or ImeMode.ANDROID.value
-        s.phone_mirror_source = self.pm_source_combo.currentData() or "auto"
-        s.phone_mirror_bitrate_mbps = self.pm_bitrate_spin.value()
-        s.phone_mirror_always_on_top = self.pm_top_switch.isChecked()
-        s.extend_w = self.extend_w_spin.value()
-        s.extend_h = self.extend_h_spin.value()
-        s.extend_hz = self.extend_hz_spin.value()
-        s.auto_reconnect = self.auto_reconnect.isChecked()
-
-    def _on_apply(self) -> None:
-        self.read_settings(self._win.settings)
-        self._win.settings.save()
-        self._win.on_settings_applied()
-        InfoBar.success("设置已保存", "串流参数已生效并同步到安卓端", duration=2500, parent=self)
+    def set_running_locked(self, locked: bool) -> None:
+        self.lock_lbl.setVisible(locked)
+        self.extend_w_spin.setEnabled(not locked)
+        self.extend_h_spin.setEnabled(not locked)
+        self.extend_hz_spin.setEnabled(not locked)
 
     def refresh_backend_status(self) -> None:
-        rdp = self._win.rdp_host.detect_status()
-        parts = []
-        if rdp["ironrdp"]:
-            parts.append("IronRDP 已就绪")
-        else:
-            parts.append("IronRDP 未编译")
-        if rdp["freerdp_shadow"]:
-            parts.append("FreeRDP-Shadow 已就绪")
-        if rdp["windows_rdp"]:
-            parts.append("Win原生RDP 在线")
-        self.rdp_status_label.setText("状态: " + " · ".join(parts))
+        if hasattr(self._win, "conn_page"):
+            self._win.conn_page.refresh_backend_status()
 
-        ml = self._win.moonlight_host.detect_status()
-        if ml["running"]:
-            self.ml_status_label.setText(f"状态: Sunshine/Apollo 运行中 (:{ml['http_port']})")
-            self.ml_download_btn.setEnabled(False)
-        elif ml["installed"]:
-            self.ml_status_label.setText(f"状态: 已安装 ({ml['path']})，切到 Moonlight 时自动启动")
-            self.ml_download_btn.setEnabled(False)
-        else:
-            self.ml_status_label.setText("状态: 未检测到 Sunshine/Apollo（可点击下方一键下载便携版）")
-            self.ml_download_btn.setEnabled(True)
-
-    def _download_sunshine(self) -> None:
-        self.ml_download_btn.setEnabled(False)
-        self.ml_status_label.setText("状态: 正在下载 Sunshine 便携版…")
-
-        def work() -> None:
-            try:
-                p = self._win.moonlight_host.download_portable_sunshine(
-                    on_progress=self._dl_relay.progress.emit
-                )
-                self._dl_relay.finished.emit(True, f"Sunshine 便携版就绪: {p}")
-            except Exception as exc:
-                self._dl_relay.finished.emit(False, str(exc))
-
-        threading.Thread(target=work, daemon=True, name="sunshine-dl").start()
-
-    def _on_dl_progress(self, msg: str) -> None:
-        self.ml_status_label.setText(f"状态: {msg}")
-
-    def _on_dl_finished(self, ok: bool, msg: str) -> None:
-        self.refresh_backend_status()
-        if ok:
-            InfoBar.success("Sunshine 下载完成", msg, duration=4000, parent=self)
-        else:
-            InfoBar.error("Sunshine 下载失败", msg, duration=5000, parent=self)
-
-    def _submit_moonlight_pin(self) -> None:
-        pin = self.ml_pin_edit.text().strip()
-        if not pin:
-            return
-        ok = self._win.moonlight_host.submit_pin(pin)
-        if ok:
-            self.ml_pin_edit.clear()
-            InfoBar.success("配对成功", "Moonlight PIN 配对完成", duration=2500, parent=self)
-        else:
-            InfoBar.error("配对失败", "请确认 Sunshine 已启动且 PIN 正确", duration=3500, parent=self)
+    def _on_apply(self) -> None:
+        s = self._win.settings
+        if self.extend_w_spin.isEnabled():
+            s.extend_w = self.extend_w_spin.value()
+            s.extend_h = self.extend_h_spin.value()
+            s.extend_hz = self.extend_hz_spin.value()
+        s.auto_reconnect = self.auto_reconnect.isChecked()
+        s.save()
+        self._win.on_settings_applied()
+        InfoBar.success("设置已保存", "通用配置已更新", duration=2000, parent=self)

@@ -45,7 +45,7 @@ log = logging.getLogger("screenconnect.ui")
 
 class _UiRelay(QObject):
     share_error = Signal(str)
-    ime_proxy_toggle = Signal(bool)
+    ime_proxy_toggle = Signal(bool, str)
     wireless_adb_done = Signal(bool, str)
 
 
@@ -289,6 +289,9 @@ class MainWindow(FluentWindow):
             self.clipboard.set_enabled(False)
 
         self.stats_page.set_mode(self._mode.value)
+        is_running = self._mode != Mode.CLOSED
+        self.conn_page.set_running_locked(is_running, self._mode)
+        self.settings_page.set_running_locked(is_running)
         self._push_mode_and_stream_config(stream_info)
 
     def _push_mode_and_stream_config(self, stream_info: dict | None = None) -> None:
@@ -516,32 +519,57 @@ class MainWindow(FluentWindow):
         if not self.share.enter(w, h, self._tablet_rotation):
             raise RuntimeError("虚拟显示器创建失败，请检查 Parsec VDD 驱动状态")
 
-    def _toggle_ime_proxy(self, visible: bool) -> None:
+    def _toggle_ime_proxy(self, visible: bool, text: str = "") -> None:
+        self._ime_proxy.update_android_text(text)
         if visible:
-            self._ime_proxy.show_on_primary_monitor()
+            # Show passively at top-center without stealing focus from active Windows apps!
+            self._ime_proxy.show_on_primary_monitor(activate=False)
         else:
             self._ime_proxy.hide_proxy()
 
     # ---- Settings & Monitor change handlers ---------------------------------
     def on_settings_applied(self) -> None:
         self._refresh_protocol_badge()
-        self.settings_page.refresh_backend_status()
+        self.conn_page.load_protocol_settings(self.settings)
+        self.conn_page.refresh_backend_status()
+        self.settings_page.load_from_settings(self.settings)
+        if self._mode == Mode.PHONE_MIRROR:
+            self._phone_win._on_pin_toggled(self.settings.phone_mirror_always_on_top)
+        if self._mode == Mode.SHARE:
+            self.share._update_ime_proxy()
         if self._connected:
             self.host.send_json({"t": "stream_params", **self.settings.to_wire_params()})
             if self._mode in (Mode.PC_MIRROR, Mode.EXTEND):
-                self._stop_stream_hosts()
-                try:
-                    info = (
-                        self._start_pc_stream_for_mirror()
-                        if self._mode == Mode.PC_MIRROR
-                        else self._start_pc_stream_for_extend()
+                if self.settings.protocol == StreamProtocol.RDP.value and self.rdp_host.is_running:
+                    self.rdp_host.update_stream_params(
+                        fps=self.settings.fps,
+                        bitrate_kbps=self.settings.bitrate_kbps,
+                        scale=self.settings.scale,
                     )
-                    self._push_mode_and_stream_config(info)
-                except Exception as exc:
-                    InfoBar.error("切换串流协议失败", str(exc), duration=5000, parent=self)
+                else:
+                    self._stop_stream_hosts()
+                    try:
+                        info = (
+                            self._start_pc_stream_for_mirror()
+                            if self._mode == Mode.PC_MIRROR
+                            else self._start_pc_stream_for_extend()
+                        )
+                        self._push_mode_and_stream_config(info)
+                    except Exception as exc:
+                        InfoBar.error("切换串流协议失败", str(exc), duration=5000, parent=self)
 
     def _on_tablet_stream_params(self, data: dict) -> None:
-        if self.settings.apply_wire_params(data):
+        # Reject protocol/codec/phone_mirror_source changes from Android while running
+        if self._mode != Mode.CLOSED:
+            data = {
+                k: v for k, v in data.items()
+                if k not in ("protocol", "codec", "phoneMirrorSource")
+            }
+            if self.settings.protocol == StreamProtocol.MOONLIGHT.value:
+                data.pop("fps", None)
+                data.pop("bitrateKbps", None)
+        if data and self.settings.apply_wire_params(data):
+            self.conn_page.load_protocol_settings(self.settings)
             self.settings_page.load_from_settings(self.settings)
             self.on_settings_applied()
 
@@ -794,6 +822,8 @@ class MainWindow(FluentWindow):
         self._phone_win.hide()
         self._mode = Mode.CLOSED
         self.conn_page.select_mode(Mode.CLOSED.value)
+        self.conn_page.set_running_locked(False, Mode.CLOSED)
+        self.settings_page.set_running_locked(False)
         self.share.reset()
         self.conn_page.set_connected(False, reason[:60])
         self.stats_page.set_connected(False)

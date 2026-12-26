@@ -34,9 +34,43 @@ class _SettingsScreenState extends State<SettingsScreen> {
         builder: (context, _) {
           final rdpOk = _nativeStatus['rdpLoaded'] == true;
           final mlOk = _nativeStatus['moonlightLoaded'] == true;
+          final isRunning = session.connected && session.mode != 'closed';
+          final isMoonlightRunning = isRunning && session.protocol == 'moonlight';
           return ListView(
             padding: const EdgeInsets.all(16),
             children: [
+              if (isRunning) ...[
+                Card(
+                  elevation: 0,
+                  color: Theme.of(context).colorScheme.secondaryContainer,
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: Padding(
+                    padding: const EdgeInsets.all(12),
+                    child: Row(
+                      children: [
+                        Icon(
+                          Icons.lock_outline,
+                          size: 18,
+                          color: Theme.of(context).colorScheme.onSecondaryContainer,
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            '当前正在运行（${session.mode}）：协议、编码格式与投屏源已锁定，请先切回「关闭」模式再修改。',
+                            style: TextStyle(
+                              fontSize: 12.5,
+                              color: Theme.of(context).colorScheme.onSecondaryContainer,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 12),
+              ],
               Card(
                 elevation: 0,
                 shape: RoundedRectangleBorder(
@@ -57,8 +91,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
                           ButtonSegment(value: 'moonlight', label: Text('Moonlight')),
                         ],
                         selected: {session.protocol},
-                        onSelectionChanged: (s) =>
-                            session.pushStreamParams(newProtocol: s.first),
+                        onSelectionChanged: isRunning
+                            ? null
+                            : (s) => session.pushStreamParams(newProtocol: s.first),
                       ),
                       const SizedBox(height: 10),
                       Text(
@@ -107,7 +142,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                               DropdownMenuItem(value: 'h264', child: Text('H.264 (AVC)')),
                               DropdownMenuItem(value: 'av1', child: Text('AV1')),
                             ],
-                            onChanged: session.protocol == 'rdp'
+                            onChanged: (isRunning || session.protocol == 'rdp')
                                 ? null
                                 : (v) {
                                     if (v != null) session.pushStreamParams(newCodec: v);
@@ -131,8 +166,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         divisions: 79,
                         value: (session.bitrateKbps / 1000.0).clamp(1.0, 80.0),
                         label: '${(session.bitrateKbps / 1000).toStringAsFixed(0)} Mbps',
-                        onChanged: (v) =>
-                            session.pushStreamParams(newBitrateKbps: (v * 1000).round()),
+                        onChanged: isMoonlightRunning
+                            ? null
+                            : (v) => session.pushStreamParams(
+                                newBitrateKbps: (v * 1000).round()),
                       ),
                       Text('目标帧率: ${session.fps} FPS'),
                       Slider(
@@ -141,8 +178,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         divisions: 7,
                         value: session.fps.toDouble().clamp(15, 120),
                         label: '${session.fps} FPS',
-                        onChanged: (v) =>
-                            session.pushStreamParams(newFps: v.round()),
+                        onChanged: isMoonlightRunning
+                            ? null
+                            : (v) => session.pushStreamParams(newFps: v.round()),
                       ),
                     ],
                   ),
@@ -203,8 +241,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
                           ButtonSegment(value: 'android_cast', label: Text('选应用/原生')),
                         ],
                         selected: {session.phoneMirrorSource},
-                        onSelectionChanged: (s) =>
-                            session.pushStreamParams(newPhoneMirrorSource: s.first),
+                        onSelectionChanged: isRunning
+                            ? null
+                            : (s) => session.pushStreamParams(
+                                newPhoneMirrorSource: s.first),
                       ),
                     ],
                   ),
