@@ -312,7 +312,7 @@ class PhoneMirrorWindow(QWidget):
         self._top_bar_h = 38
         self._nav_bar_h = 44
         self._follow_window_aspect = False
-        self._target_long_edge = 1920
+        self._target_short_edge = 1080
         self._autofit_in_progress = False
         self._suppress_autofit_until = 0.0
         self._last_requested_vd_size: tuple[int, int] = (0, 0)
@@ -429,12 +429,12 @@ class PhoneMirrorWindow(QWidget):
         start_app: str = "",
         app_title: str = "",
         follow_window_aspect: bool = False,
-        target_long_edge: int = 1920,
+        target_short_edge: int = 1080,
     ) -> None:
         self.stop_mirror()
         self._active_source = source_tag
         self._follow_window_aspect = bool(follow_window_aspect and new_display)
-        self._target_long_edge = max(960, min(2560, int(target_long_edge)))
+        self._target_short_edge = max(360, min(2160, int(target_short_edge)))
         self._last_requested_vd_size = (0, 0)
         self._update_source_buttons()
         if source_tag == "app_cast":
@@ -587,20 +587,21 @@ class PhoneMirrorWindow(QWidget):
             self._resize_timer.start()
 
     def _apply_window_aspect_to_vd(self) -> None:
-        """Resize Android Virtual Display live to match the PC window's dragged aspect ratio."""
+        """Resize Android Virtual Display live to match the PC window's dragged aspect ratio,
+        anchored to the selected resolution tier's short edge (e.g. 720p / 1080p / 1440p)."""
         if not self._follow_window_aspect or self._scrcpy is None:
             return
         cw = max(120, self._canvas.width())
         ch = max(120, self._canvas.height())
-        long_edge = self._target_long_edge
+        short_edge = self._target_short_edge
         if cw >= ch:
-            tw = long_edge
-            th = int(round(long_edge * (ch / cw)))
+            th = short_edge
+            tw = int(round(short_edge * (cw / ch)))
         else:
-            th = long_edge
-            tw = int(round(long_edge * (cw / ch)))
-        tw = max(480, min(2560, (tw // 8) * 8))
-        th = max(480, min(2560, (th // 8) * 8))
+            tw = short_edge
+            th = int(round(short_edge * (ch / cw)))
+        tw = max(360, min(3840, (tw // 8) * 8))
+        th = max(360, min(3840, (th // 8) * 8))
         if (tw, th) == self._last_requested_vd_size or (tw, th) == self._last_video_size:
             return
         self._last_requested_vd_size = (tw, th)

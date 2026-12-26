@@ -92,6 +92,7 @@ class Session extends ChangeNotifier with WidgetsBindingObserver {
   String codec = 'hevc';
   int fps = 60;
   int bitrateKbps = 12000;
+  String resolutionTier = 'native'; // native | 360p | 540p | 720p | 1080p | 1440p | 2160p
   double scale = 1.0;
   String imeMode = 'android';
   String phoneMirrorSource = 'auto'; // 'auto' | 'scrcpy' | 'android_cast'
@@ -455,6 +456,9 @@ class Session extends ChangeNotifier with WidgetsBindingObserver {
     if (data['codec'] is String) codec = data['codec'] as String;
     if (data['fps'] is num) fps = (data['fps'] as num).toInt();
     if (data['bitrateKbps'] is num) bitrateKbps = (data['bitrateKbps'] as num).toInt();
+    if (data['resolutionTier'] is String) {
+      resolutionTier = data['resolutionTier'] as String;
+    }
     if (data['scale'] is num) scale = (data['scale'] as num).toDouble();
     if (data['imeMode'] is String) imeMode = data['imeMode'] as String;
     if (data['phoneMirrorSource'] is String) {
@@ -575,6 +579,7 @@ class Session extends ChangeNotifier with WidgetsBindingObserver {
     String? newCodec,
     int? newFps,
     int? newBitrateKbps,
+    String? newResolutionTier,
     double? newScale,
     String? newImeMode,
     String? newPhoneMirrorSource,
@@ -583,6 +588,7 @@ class Session extends ChangeNotifier with WidgetsBindingObserver {
     if (newCodec != null) codec = newCodec;
     if (newFps != null) fps = newFps;
     if (newBitrateKbps != null) bitrateKbps = newBitrateKbps;
+    if (newResolutionTier != null) resolutionTier = newResolutionTier;
     if (newScale != null) scale = newScale;
     if (newImeMode != null) imeMode = newImeMode;
     if (newPhoneMirrorSource != null) phoneMirrorSource = newPhoneMirrorSource;
@@ -594,6 +600,7 @@ class Session extends ChangeNotifier with WidgetsBindingObserver {
         'codec': codec,
         'fps': fps,
         'bitrateKbps': bitrateKbps,
+        'resolutionTier': resolutionTier,
         'scale': scale,
         'imeMode': imeMode,
         'phoneMirrorSource': phoneMirrorSource,

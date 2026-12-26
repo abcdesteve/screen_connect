@@ -159,6 +159,42 @@ class _SettingsScreenState extends State<SettingsScreen> {
                           ),
                         ),
                       const SizedBox(height: 8),
+                      Row(
+                        children: [
+                          const Text('分辨率档位'),
+                          const Spacer(),
+                          DropdownButton<String>(
+                            value: const [
+                              'native',
+                              '360p',
+                              '540p',
+                              '720p',
+                              '1080p',
+                              '1440p',
+                              '2160p',
+                            ].contains(session.resolutionTier)
+                                ? session.resolutionTier
+                                : 'native',
+                            items: const [
+                              DropdownMenuItem(value: 'native', child: Text('原生分辨率')),
+                              DropdownMenuItem(value: '360p', child: Text('360p')),
+                              DropdownMenuItem(value: '540p', child: Text('540p')),
+                              DropdownMenuItem(value: '720p', child: Text('720p')),
+                              DropdownMenuItem(value: '1080p', child: Text('1080p')),
+                              DropdownMenuItem(value: '1440p', child: Text('1440p (2K)')),
+                              DropdownMenuItem(value: '2160p', child: Text('2160p (4K)')),
+                            ],
+                            onChanged: isMoonlightRunning
+                                ? null
+                                : (v) {
+                                    if (v != null) {
+                                      session.pushStreamParams(newResolutionTier: v);
+                                    }
+                                  },
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 8),
                       Text('码率: ${(session.bitrateKbps / 1000).toStringAsFixed(1)} Mbps'),
                       Slider(
                         min: 1.0,

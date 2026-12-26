@@ -20,7 +20,8 @@ class Settings:
     codec: str = "hevc"                           # "hevc" | "h264" | "av1"
     fps: int = 60
     bitrate_kbps: int = 12000                     # 1000..80000 kbps
-    scale: float = 1.0                            # 0.25..1.0
+    resolution_tier: str = "native"               # native | 360p | 540p | 720p | 1080p | 1440p | 2160p
+    scale: float = 1.0                            # derived from resolution_tier + source screen
     preset: str = "fast"
 
     # ---- RDP settings ----
@@ -41,6 +42,7 @@ class Settings:
 
     # ---- Phone Mirror (scrcpy + Android native MediaProjection + App Continuity) ----
     phone_mirror_source: str = "auto"             # "auto" | "scrcpy" | "android_cast" | "app_cast"
+    phone_mirror_resolution: str = "1080p"        # native | 360p | 540p | 720p | 1080p | 1440p | 2160p
     phone_mirror_bitrate_mbps: int = 8
     phone_mirror_max_fps: int = 60
     phone_mirror_max_size: int = 1920
@@ -50,10 +52,8 @@ class Settings:
     app_cast_package: str = ""                    # target package (empty = virtual desktop launcher)
     app_cast_label: str = ""                      # display name for UI
     app_cast_tablet_mode: bool = False            # independent toggle: custom aspect / tablet sw600dp
-    app_cast_preset: str = "tablet_16_9"          # tablet_16_9 | tablet_16_10 | tablet_4_3 | phone_9_16 | custom
-    app_cast_custom_w: int = 1920
-    app_cast_custom_h: int = 1080
-    app_cast_custom_dpi: int = 240
+    app_cast_resolution: str = "1080p"            # 360p | 540p | 720p | 1080p | 1440p | 2160p
+    app_cast_aspect: str = "16:9"                 # 16:9 | 16:10 | 4:3 | 9:16
     app_cast_force_relaunch: bool = True          # '+' prefix so app adopts new display density/orientation
 
     # ---- Share Mode & IME settings ----
@@ -65,8 +65,9 @@ class Settings:
     auto_reconnect: bool = True
     tablet_ip: str = ""
     tablet_port: int = 8765
-    extend_w: int = 2560
-    extend_h: int = 1600
+    extend_resolution: str = "1080p"              # 720p | 1080p | 1440p | 2160p (safe VDD fallback)
+    extend_w: int = 1920
+    extend_h: int = 1080
     extend_hz: int = 60
 
     def to_wire_params(self) -> dict:
@@ -76,6 +77,7 @@ class Settings:
             "codec": self.codec,
             "fps": self.fps,
             "bitrateKbps": self.bitrate_kbps,
+            "resolutionTier": self.resolution_tier,
             "scale": self.scale,
             "rdpPort": 3389 if self.rdp_backend == RdpBackend.WINDOWS_RDP.value else self.rdp_port,
             "rdpBackend": self.rdp_backend,
@@ -93,6 +95,7 @@ class Settings:
             "codec": ("codec", str),
             "fps": ("fps", int),
             "bitrateKbps": ("bitrate_kbps", int),
+            "resolutionTier": ("resolution_tier", str),
             "scale": ("scale", float),
             "imeMode": ("ime_mode", str),
             "rdpBackend": ("rdp_backend", str),

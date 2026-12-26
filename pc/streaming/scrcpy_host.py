@@ -140,7 +140,7 @@ class ScrcpyHost:
         self._on_meta = on_device_meta
         self._bitrate = max(1, bitrate_mbps) * 1_000_000
         self._max_fps = max(10, min(120, max_fps))
-        self._max_size = max(720, max_size)
+        self._max_size = 0 if max_size <= 0 else max(360, int(max_size))
         self._local_port = local_port
         self._new_display = new_display.strip()
         self._start_app = start_app.strip()

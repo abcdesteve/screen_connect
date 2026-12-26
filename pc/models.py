@@ -47,6 +47,90 @@ class ImeMode(str, Enum):
     WINDOWS = "windows" # Windows IME with visible floating proxy on primary PC monitor
 
 
+# ---- Unified Resolution Tiers (360p / 540p / 720p / 1080p / 1440p / 2160p) ----
+RESOLUTION_TIERS: tuple[str, ...] = (
+    "native",
+    "360p",
+    "540p",
+    "720p",
+    "1080p",
+    "1440p",
+    "2160p",
+)
+VDD_SAFE_TIERS: tuple[str, ...] = ("720p", "1080p", "1440p", "2160p")
+
+_TIER_PX: dict[str, int] = {
+    "native": 0,
+    "360p": 360,
+    "540p": 540,
+    "720p": 720,
+    "1080p": 1080,
+    "1440p": 1440,
+    "2160p": 2160,
+}
+
+_ASPECT_RATIOS: dict[str, tuple[int, int]] = {
+    "16:9": (16, 9),
+    "16:10": (16, 10),
+    "4:3": (4, 3),
+    "9:16": (9, 16),
+}
+
+
+def tier_short_edge(tier: str | None) -> int:
+    """Return short-edge pixel target for a tier string (0 means native/unscaled)."""
+    return _TIER_PX.get((tier or "").strip().lower(), 0)
+
+
+def compute_tier_scale(tier: str | None, ref_w: int, ref_h: int) -> float:
+    """Compute downscale factor `0.25..1.0` from a real screen `(ref_w, ref_h)` to `tier`."""
+    target = tier_short_edge(tier)
+    short = min(ref_w, ref_h)
+    if target <= 0 or short <= 0:
+        return 1.0
+    return max(0.25, min(1.0, target / float(short)))
+
+
+def compute_tier_dimensions(
+    tier: str | None,
+    ref_w: int,
+    ref_h: int,
+    *,
+    allow_upscale: bool = False,
+    align: int = 8,
+) -> tuple[int, int]:
+    """Compute `(w, h)` preserving the exact aspect ratio of `(ref_w, ref_h)` at `tier`."""
+    if ref_w <= 0 or ref_h <= 0:
+        ref_w, ref_h = 1920, 1080
+    target = tier_short_edge(tier)
+    short = min(ref_w, ref_h)
+    if target <= 0 or (not allow_upscale and target >= short):
+        w, h = ref_w, ref_h
+    else:
+        ratio = target / float(short)
+        w = int(round(ref_w * ratio))
+        h = int(round(ref_h * ratio))
+    if align > 1:
+        w = max(align, (w // align) * align)
+        h = max(align, (h // align) * align)
+    return max(240, min(3840, w)), max(240, min(3840, h))
+
+
+def compute_aspect_dimensions(tier: str | None, aspect: str = "16:9") -> tuple[int, int]:
+    """Compute `(w, h)` for a named aspect ratio (`16:9`/`16:10`/`4:3`/`9:16`) at `tier`."""
+    aw, ah = _ASPECT_RATIOS.get(aspect, (16, 9))
+    target = tier_short_edge(tier) or 1080
+    if aw >= ah:
+        h = target
+        w = int(round(target * aw / ah))
+    else:
+        w = target
+        h = int(round(target * ah / aw))
+    w = max(320, min(3840, (w // 8) * 8))
+    h = max(320, min(3840, (h // 8) * 8))
+    return w, h
+
+
 @dataclass(slots=True)
 class TouchEvent:
     id: int

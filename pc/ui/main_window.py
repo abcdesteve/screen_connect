@@ -31,7 +31,14 @@ from input.injector import (
 )
 from input.keyboard_capture import KeyboardMonitor
 from input.mouse_capture import MouseMonitor
-from models import Mode, StreamProtocol
+from models import (
+    Mode,
+    StreamProtocol,
+    compute_aspect_dimensions,
+    compute_tier_dimensions,
+    compute_tier_scale,
+    tier_short_edge,
+)
 from streaming import MoonlightHostManager, RdpHostManager
 from transport.server import WsServer
 from virtual_display import VirtualDisplaySession
@@ -313,25 +320,30 @@ class MainWindow(FluentWindow):
         self.host.send_json(cfg)
 
     # ---- Phone Mirror (scrcpy + Android native MediaProjection + App Continuity) ----
+    def _resolve_phone_mirror_max_size(self) -> int:
+        """Calculate scrcpy/MediaProjection `max_size` from the phone's real aspect ratio & tier."""
+        tier = self.settings.phone_mirror_resolution
+        if not tier or tier == "native":
+            return 0  # 0 = scrcpy native full resolution (no downscale)
+        ref_w = self._tablet_w or 1080
+        ref_h = self._tablet_h or 1920
+        w, h = compute_tier_dimensions(tier, ref_w, ref_h, allow_upscale=False)
+        return max(w, h)
+
     def _resolve_app_cast_display(self) -> tuple[str, int]:
-        """Compute scrcpy `new_display=WxH/DPI` spec and target long edge from settings."""
+        """Compute scrcpy `new_display=WxH/DPI` spec and target short edge from tier + aspect."""
         s = self.settings
+        tier = s.app_cast_resolution or "1080p"
+        short_target = tier_short_edge(tier) or 1080
         if not s.app_cast_tablet_mode:
-            return "1080x1920/420", 1920
-        presets = {
-            "tablet_16_9": (1920, 1080, 240),
-            "tablet_16_10": (1920, 1200, 240),
-            "tablet_4_3": (1600, 1200, 240),
-            "phone_9_16": (1080, 1920, 420),
-        }
-        w, h, dpi = presets.get(
-            s.app_cast_preset,
-            (s.app_cast_custom_w, s.app_cast_custom_h, s.app_cast_custom_dpi),
-        )
-        w = max(480, min(2560, (int(w) // 8) * 8))
-        h = max(480, min(2560, (int(h) // 8) * 8))
-        dpi = max(120, min(640, int(dpi)))
-        return f"{w}x{h}/{dpi}", max(w, h)
+            w, h = compute_aspect_dimensions(tier, "9:16")
+            dpi = max(160, min(560, int(round(min(w, h) * 160 / 411))))
+            return f"{w}x{h}/{dpi}", min(w, h)
+        w, h = compute_aspect_dimensions(tier, s.app_cast_aspect or "16:9")
+        short = min(w, h)
+        # Auto-pick DPI so smallestWidthDp >= 640dp (triggers Tablet/Dual-Pane even at 720p!)
+        dpi = max(120, min(320, int(short * 160 / 640)))
+        return f"{w}x{h}/{dpi}", short_target
 
     def refresh_android_apps(self) -> None:
         serial = self._usb_serial
@@ -381,13 +393,14 @@ class MainWindow(FluentWindow):
         if source == "android_cast" or (source == "auto" and not self._usb_serial):
             if not self._connected:
                 raise RuntimeError("安卓原生投屏（选择应用投屏）需要先连接手机端 App")
+            max_sz = self._resolve_phone_mirror_max_size() or max(self._tablet_w, self._tablet_h, 1920)
             self._phone_win.start_android_cast(self.host.send_json)
             self.host.send_json({
                 "t": "phone_cast",
                 "action": "start",
                 "bitrateMbps": self.settings.phone_mirror_bitrate_mbps,
                 "maxFps": self.settings.phone_mirror_max_fps,
-                "maxSize": self.settings.phone_mirror_max_size,
+                "maxSize": max_sz,
             })
             return
 
@@ -402,7 +415,7 @@ class MainWindow(FluentWindow):
         if source == "app_cast":
             if self._apps_loaded_serial != self._usb_serial:
                 self.refresh_android_apps()
-            vd_spec, long_edge = self._resolve_app_cast_display()
+            vd_spec, short_edge = self._resolve_app_cast_display()
             pkg = self.settings.app_cast_package.strip()
             start_arg = (
                 ("+" + pkg) if (pkg and self.settings.app_cast_force_relaunch) else pkg
@@ -411,13 +424,13 @@ class MainWindow(FluentWindow):
                 serial=self._usb_serial,
                 bitrate_mbps=self.settings.phone_mirror_bitrate_mbps,
                 max_fps=self.settings.phone_mirror_max_fps,
-                max_size=max(self.settings.phone_mirror_max_size, long_edge),
+                max_size=0,  # virtual display already uses the exact tier resolution!
                 source_tag="app_cast",
                 new_display=vd_spec,
                 start_app=start_arg,
                 app_title=self.settings.app_cast_label or pkg or "虚拟桌面",
                 follow_window_aspect=self.settings.app_cast_tablet_mode,
-                target_long_edge=long_edge,
+                target_short_edge=short_edge,
             )
             return
 
@@ -425,7 +438,7 @@ class MainWindow(FluentWindow):
             serial=self._usb_serial,
             bitrate_mbps=self.settings.phone_mirror_bitrate_mbps,
             max_fps=self.settings.phone_mirror_max_fps,
-            max_size=self.settings.phone_mirror_max_size,
+            max_size=self._resolve_phone_mirror_max_size(),
             source_tag="scrcpy",
         )
 
@@ -495,9 +508,12 @@ class MainWindow(FluentWindow):
         output_name: str,
     ) -> dict:
         x, y, w, h = rect
+        # Derive exact stream scale / output size from actual monitor or VDD dimensions + tier
+        self.settings.scale = compute_tier_scale(self.settings.resolution_tier, w, h)
         proto = StreamProtocol.from_wire(self.settings.protocol)
         if proto == StreamProtocol.MOONLIGHT:
-            info = self.moonlight_host.ensure_running(output_name=output_name, w=w, h=h)
+            out_w, out_h = compute_tier_dimensions(self.settings.resolution_tier, w, h)
+            info = self.moonlight_host.ensure_running(output_name=output_name, w=out_w, h=out_h)
         else:
             info = self.rdp_host.start(rect=rect, monitor_index=monitor_index)
         # Ensure ADB reverse covers the active streaming ports when USB is attached
@@ -629,6 +645,8 @@ class MainWindow(FluentWindow):
             self.host.send_json({"t": "stream_params", **self.settings.to_wire_params()})
             if self._mode in (Mode.PC_MIRROR, Mode.EXTEND):
                 if self.settings.protocol == StreamProtocol.RDP.value and self.rdp_host.is_running:
+                    rw, rh = self.rdp_host._active_rect[2], self.rdp_host._active_rect[3]
+                    self.settings.scale = compute_tier_scale(self.settings.resolution_tier, rw, rh)
                     self.rdp_host.update_stream_params(
                         fps=self.settings.fps,
                         bitrate_kbps=self.settings.bitrate_kbps,
@@ -656,6 +674,7 @@ class MainWindow(FluentWindow):
             if self.settings.protocol == StreamProtocol.MOONLIGHT.value:
                 data.pop("fps", None)
                 data.pop("bitrateKbps", None)
+                data.pop("resolutionTier", None)
         if data and self.settings.apply_wire_params(data):
             self.conn_page.load_protocol_settings(self.settings)
             self.settings_page.load_from_settings(self.settings)
