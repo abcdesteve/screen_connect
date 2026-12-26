@@ -133,7 +133,9 @@ class InputBridge {
   static Future<void> updateShareWindows(List<dynamic> windows) async {
     try {
       await _shareOverlayChannel.invokeMethod('updateWindows', windows);
-    } catch (_) {}
+    } catch (e) {
+      AppLogger.instance.warn('SHARE', 'updateWindows failed', '$e');
+    }
   }
 
   static Future<void> pushShareWindowFrame(int windowId, Uint8List jpegBytes) async {

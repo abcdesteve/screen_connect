@@ -137,35 +137,18 @@ class ConnPage(QWidget):
         self.pc_proto_seg.currentItemChanged.connect(self._on_home_pc_proto_changed)
         pbl.addWidget(self.pc_proto_seg)
 
-        # Android -> PC protocol type (shown in phone_mirror)
+        # Android -> PC protocol type (shown in phone_mirror; app continuity lives in PhoneMirrorWindow top bar!)
         self.phone_proto_seg = SegmentedWidget(self.proto_box)
         self.phone_proto_seg.addItem("scrcpy", "scrcpy", icon=FluentIcon.PHONE)
         self.phone_proto_seg.addItem("android_cast", "安卓应用投屏", icon=FluentIcon.APPLICATION)
-        self.phone_proto_seg.addItem("app_cast", "应用流转", icon=FluentIcon.TILES)
         init_phone_src = (
-            self._win.settings.phone_mirror_source
-            if self._win.settings.phone_mirror_source in ("scrcpy", "android_cast", "app_cast")
+            "android_cast"
+            if self._win.settings.phone_mirror_source == "android_cast"
             else "scrcpy"
         )
         self.phone_proto_seg.setCurrentItem(init_phone_src)
         self.phone_proto_seg.currentItemChanged.connect(self._on_home_phone_proto_changed)
         pbl.addWidget(self.phone_proto_seg)
-
-        # Compact app picker (shown ONLY in phone_mirror + app_cast!)
-        self.app_cast_box = QWidget(self.proto_box)
-        acl = QHBoxLayout(self.app_cast_box)
-        acl.setContentsMargins(0, 2, 0, 0)
-        acl.setSpacing(6)
-        self.app_combo = ComboBox(self.app_cast_box)
-        self.app_combo.setMinimumWidth(200)
-        self.app_combo.addItem("虚拟桌面（在窗口内自选应用）", userData="")
-        self.app_combo.currentIndexChanged.connect(self._on_app_cast_picked)
-        self.app_refresh_btn = PushButton("刷新应用", self.app_cast_box)
-        self.app_refresh_btn.clicked.connect(lambda: self._win.refresh_android_apps())
-        acl.addWidget(self.app_combo, 1)
-        acl.addWidget(self.app_refresh_btn)
-        self.app_cast_box.setVisible(False)
-        pbl.addWidget(self.app_cast_box)
 
         self.proto_box.setVisible(False)
         ml.addWidget(self.proto_box)
@@ -293,48 +276,12 @@ class ConnPage(QWidget):
 
         self.phone_proto_seg.blockSignals(True)
         try:
-            mapped = phone_source if phone_source in ("scrcpy", "android_cast", "app_cast") else "scrcpy"
+            mapped = "android_cast" if phone_source == "android_cast" else "scrcpy"
             self.phone_proto_seg.setCurrentItem(mapped)
         except Exception:
             pass
         finally:
             self.phone_proto_seg.blockSignals(False)
-        self._sync_app_cast_box_visibility()
-
-    def set_android_apps(self, apps: list[tuple[str, str, bool]], selected_pkg: str = "") -> None:
-        """Populate the App Continuity dropdown with launchable Android apps."""
-        self.app_combo.blockSignals(True)
-        self.app_combo.clear()
-        self.app_combo.addItem("虚拟桌面（在窗口内自选应用）", userData="")
-        for label, pkg, is_user in apps:
-            tag = "" if is_user else " [系统]"
-            self.app_combo.addItem(f"{label}{tag} ({pkg})", userData=pkg)
-        target_pkg = selected_pkg or self._win.settings.app_cast_package
-        if target_pkg:
-            for i in range(self.app_combo.count()):
-                if self.app_combo.itemData(i) == target_pkg:
-                    self.app_combo.setCurrentIndex(i)
-                    break
-        self.app_combo.blockSignals(False)
-        self.app_refresh_btn.setEnabled(True)
-        self.app_refresh_btn.setText("刷新应用")
-
-    def set_apps_loading(self, loading: bool) -> None:
-        self.app_refresh_btn.setEnabled(not loading)
-        self.app_refresh_btn.setText("读取中…" if loading else "刷新应用")
-
-    def _on_app_cast_picked(self, _idx: int) -> None:
-        pkg = self.app_combo.currentData() or ""
-        text = self.app_combo.currentText()
-        label = text.split(" (", 1)[0].replace(" [系统]", "").strip() if pkg else ""
-        self._win.on_home_app_cast_selected(pkg, label)
-
-    def _sync_app_cast_box_visibility(self) -> None:
-        is_app_cast = (
-            not self.phone_proto_seg.isHidden()
-            and self.phone_proto_seg.currentRouteKey() == "app_cast"
-        )
-        self.app_cast_box.setVisible(is_app_cast)
 
     def load_protocol_settings(self, s) -> None:
         self.sync_protocol_controls(s.protocol, s.phone_mirror_source)
@@ -356,16 +303,13 @@ class ConnPage(QWidget):
             self.proto_title_lbl.setText("选择串流协议（电脑 → 安卓）：")
             self.pc_proto_seg.setVisible(True)
             self.phone_proto_seg.setVisible(False)
-            self.app_cast_box.setVisible(False)
             self.proto_box.setVisible(True)
         elif mode == Mode.PHONE_MIRROR:
             self.proto_title_lbl.setText("选择投屏方式（安卓 → 电脑）：")
             self.pc_proto_seg.setVisible(False)
             self.phone_proto_seg.setVisible(True)
             self.proto_box.setVisible(True)
-            self._sync_app_cast_box_visibility()
         else:
-            self.app_cast_box.setVisible(False)
             self.proto_box.setVisible(False)
 
     def _on_home_pc_proto_changed(self, key: str) -> None:
@@ -373,8 +317,7 @@ class ConnPage(QWidget):
             self._win.on_home_pc_protocol_selected(key)
 
     def _on_home_phone_proto_changed(self, key: str) -> None:
-        if key in ("scrcpy", "android_cast", "app_cast"):
-            self._sync_app_cast_box_visibility()
+        if key in ("scrcpy", "android_cast"):
             self._win.on_home_phone_protocol_selected(key)
 
     def _connect_wireless_adb(self) -> None:

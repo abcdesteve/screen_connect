@@ -47,7 +47,9 @@ object ShareOverlayManager {
         Thread(r, "sc-share-win-decode").apply { isDaemon = true }
     }
     private val windows = ConcurrentHashMap<Long, FloatingWin>()
+    private val pendingFrames = ConcurrentHashMap<Long, ByteArray>()
     @Volatile private var inputCallback: ((Map<String, Any>) -> Unit)? = null
+    @Volatile private var lastPermWarnMs: Long = 0L
 
     fun setInputCallback(cb: ((Map<String, Any>) -> Unit)?) {
         inputCallback = cb
@@ -59,13 +61,23 @@ object ShareOverlayManager {
         val canAppOverlay = Settings.canDrawOverlays(context)
         if (!canAppOverlay && a11ySvc == null) {
             if (specs.isNotEmpty()) {
-                Log.w(TAG, "cannot draw share-mode floating windows: neither overlay permission nor accessibility bound")
+                val now = System.currentTimeMillis()
+                if (now - lastPermWarnMs > 3000L) {
+                    lastPermWarnMs = now
+                    Log.w(TAG, "cannot draw share-mode floating windows: neither overlay permission nor accessibility bound")
+                    NativeLogBridge.warn("SHARE", "无法显示PC悬浮窗", "无障碍服务未绑定且未授悬浮窗权限")
+                }
             }
             return
         }
-        val hostCtx: Context = if (canAppOverlay) context.applicationContext else a11ySvc!!
-        val useA11yType = !canAppOverlay
-        val wm = hostCtx.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        // Prefer TYPE_ACCESSIBILITY_OVERLAY (via AccessibilityService) — identical to
+        // ScreenConnectInjector's cursor overlay — so Honor/Android 15-17 never blocks
+        // or hides floating PC windows in the background, and bringCursorToFront() keeps
+        // the pointer cleanly above them in the same window layer. Fall back to
+        // TYPE_APPLICATION_OVERLAY if Accessibility is unbound.
+        val preferA11y = a11ySvc != null
+        val primaryCtx: Context = if (preferA11y) a11ySvc!! else context.applicationContext
+        val primaryWm = primaryCtx.getSystemService(Context.WINDOW_SERVICE) as WindowManager
         val geo = OrientationMonitor.currentGeometry()
         val screenW = geo.width.coerceAtLeast(1)
         val screenH = geo.height.coerceAtLeast(1)
@@ -81,6 +93,7 @@ object ShareOverlayManager {
                 val nw = ((spec["w"] as? Number)?.toDouble() ?: 0.0).coerceIn(0.01, 1.0)
                 val nh = ((spec["h"] as? Number)?.toDouble() ?: 0.0).coerceIn(0.01, 1.0)
                 val z = (spec["z"] as? Number)?.toInt() ?: 0
+                val title = spec["title"]?.toString() ?: ""
 
                 val px = (nx * screenW).toInt()
                 val py = (ny * screenH).toInt()
@@ -90,9 +103,23 @@ object ShareOverlayManager {
                 activeIds.add(id)
                 val existing = windows[id]
                 if (existing == null) {
-                    val created = createOverlay(hostCtx, wm, useA11yType, id, px, py, pw, ph, z)
+                    var created = createOverlay(primaryCtx, primaryWm, preferA11y, id, px, py, pw, ph, z)
+                    if (created == null && preferA11y && canAppOverlay) {
+                        val fbCtx = context.applicationContext
+                        val fbWm = fbCtx.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+                        created = createOverlay(fbCtx, fbWm, false, id, px, py, pw, ph, z)
+                    }
                     if (created != null) {
                         windows[id] = created
+                        NativeLogBridge.info(
+                            "SHARE",
+                            "显示PC悬浮窗",
+                            "id=$id title=$title rect=${px},${py} ${pw}x${ph} a11y=$preferA11y",
+                        )
+                        // Apply any JPEG frame that arrived before addView completed!
+                        pendingFrames.remove(id)?.let { buffered ->
+                            decodeAndApply(id, buffered)
+                        }
                         // Keep PC mouse pointer arrow drawn ON TOP of this floating PC window!
                         ScreenConnectInjector.get(context).bringCursorToFront()
                     }
@@ -112,16 +139,30 @@ object ShareOverlayManager {
             // Remove windows that left the virtual display or closed on PC
             val staleIds = windows.keys.filter { it !in activeIds }
             for (sid in staleIds) {
+                pendingFrames.remove(sid)
                 val removed = windows.remove(sid) ?: continue
                 runCatching { removed.wm.removeView(removed.container) }
                 removed.lastBitmap?.recycle()
+            }
+            if (staleIds.isNotEmpty() && activeIds.isEmpty()) {
+                NativeLogBridge.info("SHARE", "关闭PC悬浮窗", "removed=${staleIds.size}")
             }
         }
     }
 
     /** Decode a JPEG frame for `windowId` off-main-thread and render it onto its overlay. */
     fun pushWindowFrame(windowId: Long, jpegBytes: ByteArray) {
-        if (!windows.containsKey(windowId) || jpegBytes.isEmpty()) return
+        if (jpegBytes.isEmpty()) return
+        if (!windows.containsKey(windowId)) {
+            // Buffer latest frame so first static window frame isn't dropped while
+            // updateWindows() is still creating the overlay on mainHandler!
+            pendingFrames[windowId] = jpegBytes
+            return
+        }
+        decodeAndApply(windowId, jpegBytes)
+    }
+
+    private fun decodeAndApply(windowId: Long, jpegBytes: ByteArray) {
         decodeExec.execute {
             val bmp = BitmapFactory.decodeByteArray(jpegBytes, 0, jpegBytes.size) ?: return@execute
             mainHandler.post {
@@ -142,6 +183,7 @@ object ShareOverlayManager {
 
     /** Dismiss all floating PC window overlays (e.g. leaving Share Mode or disconnect). */
     fun clearAll(context: Context) {
+        pendingFrames.clear()
         mainHandler.post {
             for ((_, win) in windows) {
                 runCatching { win.wm.removeView(win.container) }
@@ -227,7 +269,8 @@ object ShareOverlayManager {
             wm.addView(container, params)
             FloatingWin(id, wm, container, iv, params, z)
         } catch (e: Exception) {
-            Log.e(TAG, "addView failed for share window $id: ${e.message}")
+            Log.e(TAG, "addView failed for share window $id (a11y=$useA11yType): ${e.message}")
+            NativeLogBridge.error("SHARE", "创建PC悬浮窗失败", "id=$id a11y=$useA11yType err=${e.message}")
             null
         }
     }

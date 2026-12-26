@@ -171,7 +171,6 @@ impl CredentialValidator for ScreenConnectCredentialValidator {
 enum WorkerEvent {
     Bitmap(BitmapUpdate),
     Resize(DesktopSize),
-    GraphicsResize(DesktopSize),
 }
 
 struct ScreenDisplay {
@@ -279,7 +278,6 @@ impl RdpServerDisplayUpdates for ScreenDisplayUpdates {
         match self.event_rx.recv().await {
             Some(WorkerEvent::Bitmap(b)) => Ok(Some(DisplayUpdate::Bitmap(b))),
             Some(WorkerEvent::Resize(sz)) => Ok(Some(DisplayUpdate::Resize(sz))),
-            Some(WorkerEvent::GraphicsResize(sz)) => Ok(Some(DisplayUpdate::GraphicsResize(sz))),
             None => Ok(None),
         }
     }
@@ -398,16 +396,17 @@ fn run_capture_worker(
                             gfx_shared.flush(gfx);
                             force_full = true;
                             force_frames_remaining = 4;
-                            let _ = event_tx.blocking_send(WorkerEvent::GraphicsResize(
-                                DesktopSize {
-                                    width: new_rect.width,
-                                    height: new_rect.height,
-                                },
-                            ));
+                            // Do NOT send WorkerEvent::GraphicsResize here!
+                            // ironrdp-server 0.15 downgrades GraphicsResize to DisplayUpdate::Resize
+                            // (sending DeactivateAll and killing EGFX) when its internal
+                            // pipeline_output tracker doesn't match custom ScreenGfxFactory flushes.
+                            // Our server.resize() + create_surface() + map_surface_to_output() + flush()
+                            // already delivers EGFX ResetGraphics + CreateSurface + MapSurfaceToOutput
+                            // in-place without tearing down the session!
                             info!(
                                 new_w = new_rect.width,
                                 new_h = new_rect.height,
-                                "Applied in-place EGFX GraphicsResize"
+                                "Applied in-place EGFX resize (ResetGraphics + CreateSurface)"
                             );
                             continue;
                         }

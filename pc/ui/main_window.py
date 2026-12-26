@@ -16,6 +16,7 @@ from qfluentwidgets import FluentIcon, FluentWindow, InfoBar
 
 from adb import (
     connect_wireless,
+    get_foreground_package,
     list_devices,
     remove_all_reverse,
     setup_reverse_ports,
@@ -54,7 +55,7 @@ class _UiRelay(QObject):
     share_error = Signal(str)
     ime_proxy_toggle = Signal(bool, str)
     wireless_adb_done = Signal(bool, str)
-    android_apps_loaded = Signal(object)
+    continuity_app_detected = Signal(str, str)  # (serial, package_or_empty)
 
 
 class MainWindow(FluentWindow):
@@ -64,6 +65,9 @@ class MainWindow(FluentWindow):
     def __init__(self) -> None:
         super().__init__()
         self.settings = Settings.load()
+        if self.settings.phone_mirror_source == "app_cast":
+            self.settings.phone_mirror_source = "scrcpy"
+            self.settings.save()
         self.host = WsServer(port=self.settings.tablet_port)
         self.rdp_host = RdpHostManager(self.settings)
         self.moonlight_host = MoonlightHostManager(self.settings)
@@ -75,7 +79,7 @@ class MainWindow(FluentWindow):
         self._relay.share_error.connect(self._show_share_error)
         self._relay.ime_proxy_toggle.connect(self._toggle_ime_proxy)
         self._relay.wireless_adb_done.connect(self._on_wireless_adb_done)
-        self._relay.android_apps_loaded.connect(self._on_android_apps_loaded)
+        self._relay.continuity_app_detected.connect(self._on_continuity_app_detected)
 
         self.share = ShareController(
             self.host,
@@ -97,14 +101,23 @@ class MainWindow(FluentWindow):
             always_on_top=self.settings.phone_mirror_always_on_top
         )
         self._phone_win.closed_by_user.connect(self._on_phone_window_closed)
+        self._phone_win.open_in_new_window.connect(self._on_open_foreground_app_new_window)
         self._phone_win.source_switch_requested.connect(self._on_phone_source_switch)
         self._phone_win.input_activity.connect(self._on_phone_input_activity)
+
+        # Up to 2 independent App Continuity virtual-display child windows
+        # (+ 1 main phone mirror = 3 concurrent apps total, matching Huawei multi-window).
+        self._continuity_slot_specs: tuple[tuple[int, int, str], ...] = (
+            (0x1A2B3C4E, 27184, "ScreenConnect-App1"),
+            (0x1A2B3C4F, 27185, "ScreenConnect-App2"),
+        )
+        self._continuity_slots: dict[int, PhoneMirrorWindow] = {}
+        self._continuity_busy = False
 
         self._connected = False
         self._host_started = False
         self._usb_serial: str | None = None
         self._usb_busy = False
-        self._apps_loaded_serial: str | None = None
         self._mode: Mode = Mode.CLOSED
         self._tablet_w: int = 0
         self._tablet_h: int = 0
@@ -258,6 +271,7 @@ class MainWindow(FluentWindow):
 
         # 1. Tear down previous mode cleanly
         if prev == Mode.PHONE_MIRROR:
+            self._close_all_continuity_windows()
             if self._connected and self._phone_win.active_source == "android_cast":
                 self.host.send_json({"t": "phone_cast", "action": "stop"})
             self._phone_win.stop_mirror()
@@ -305,6 +319,9 @@ class MainWindow(FluentWindow):
         self.conn_page.set_running_locked(is_running, self._mode)
         self.settings_page.set_running_locked(is_running)
         self._push_mode_and_stream_config(stream_info)
+        if self._mode == Mode.SHARE:
+            # Ensure Android has received config(mode="share") BEFORE floating windows & frames push!
+            QTimer.singleShot(250, self.share.force_window_refresh)
 
     def _push_mode_and_stream_config(self, stream_info: dict | None = None) -> None:
         if not self._connected:
@@ -346,46 +363,140 @@ class MainWindow(FluentWindow):
         dpi = max(120, min(320, int(short * 160 / 640)))
         return f"{w}x{h}/{dpi}", short_target
 
-    def refresh_android_apps(self) -> None:
+    def _close_all_continuity_windows(self) -> None:
+        """Stop and close all active App Continuity child virtual-display windows."""
+        for slot, win in list(self._continuity_slots.items()):
+            self._continuity_slots.pop(slot, None)
+            try:
+                win.blockSignals(True)
+                win.stop_mirror()
+                win.close()
+                win.deleteLater()
+            except Exception:
+                pass
+
+    def _on_continuity_child_closed(self, win: PhoneMirrorWindow) -> None:
+        for slot, existing in list(self._continuity_slots.items()):
+            if existing is win:
+                self._continuity_slots.pop(slot, None)
+                log.info("continuity child slot %d closed (%s)", slot, win.app_package)
+                break
+        win.deleteLater()
+
+    def _on_open_foreground_app_new_window(self) -> None:
+        """Triggered by '↗ 新窗口打开' in PhoneMirrorWindow top bar: detect foreground app on
+        Display 0 and launch it in an independent gyroscope-free Android Virtual Display."""
+        if self._continuity_busy:
+            return
+        if len(self._continuity_slots) >= len(self._continuity_slot_specs):
+            InfoBar.warning(
+                "已达同时流转上限",
+                "最多同时运行 3 个窗口（1 个主投屏 + 2 个独立流转窗口），请先关闭一个流转窗口。",
+                duration=4000,
+                parent=self,
+            )
+            return
         serial = self._usb_serial
         if not serial:
             serials = list_devices()
-            if serials:
-                serial = serials[0]
-                self._usb_serial = serial
+            serial = serials[0] if serials else None
+            self._usb_serial = serial
         if not serial:
-            InfoBar.warning("未检测到 ADB 设备", "应用流转需要有线或无线 ADB 连接", duration=3000, parent=self)
+            InfoBar.warning("未检测到 ADB 设备", "新窗口流转需要已连接的 ADB 设备。", duration=3000, parent=self)
             return
-        self.conn_page.set_apps_loading(True)
+
+        self._continuity_busy = True
+        self._phone_win.set_new_window_busy(True)
 
         def work() -> None:
-            from streaming.scrcpy_host import list_android_apps
-            apps = list_android_apps(serial)
-            self._relay.android_apps_loaded.emit((serial, apps))
+            pkg = get_foreground_package(serial) or ""
+            self._relay.continuity_app_detected.emit(serial, pkg)
 
-        threading.Thread(target=work, daemon=True, name="scrcpy-list-apps").start()
+        threading.Thread(target=work, daemon=True, name="continuity-detect-fg").start()
 
-    def _on_android_apps_loaded(self, payload) -> None:
-        serial, apps = payload
-        self._apps_loaded_serial = serial
-        self.conn_page.set_android_apps(apps, self.settings.app_cast_package)
+    def _on_continuity_app_detected(self, serial: str, pkg: str) -> None:
+        self._continuity_busy = False
+        self._phone_win.set_new_window_busy(False)
+        if not pkg:
+            InfoBar.info(
+                "未检测到前台应用",
+                "手机当前停留在桌面或锁屏，请先打开要流转的应用后再点击「↗ 新窗口打开」。",
+                duration=3500,
+                parent=self,
+            )
+            return
 
-    def on_home_app_cast_selected(self, package: str, label: str) -> None:
-        self.settings.app_cast_package = package
-        self.settings.app_cast_label = label
-        self.settings.save()
-        if self._mode == Mode.PHONE_MIRROR and self.settings.phone_mirror_source == "app_cast":
-            if package and self._phone_win.launch_app_on_active_vd(
-                package, label, force_restart=self.settings.app_cast_force_relaunch
-            ):
+        # If this exact app is already open in a continuity window, bring it to front
+        for existing in self._continuity_slots.values():
+            if existing.app_package == pkg:
+                existing.show()
+                existing.raise_()
+                existing.activateWindow()
+                InfoBar.info("应用已在流转中", f"{pkg} 已在独立窗口运行。", duration=2500, parent=self)
                 return
-            try:
-                self._enter_phone_mirror(force_source="app_cast")
-            except Exception as exc:
-                InfoBar.error("启动流转应用失败", str(exc), duration=4500, parent=self)
+
+        free_slot = next(
+            (idx for idx in range(len(self._continuity_slot_specs)) if idx not in self._continuity_slots),
+            None,
+        )
+        if free_slot is None:
+            InfoBar.warning(
+                "已达同时流转上限",
+                "最多同时运行 3 个窗口（含主投屏），请先关闭一个流转窗口。",
+                duration=4000,
+                parent=self,
+            )
+            return
+
+        scid, port, vd_name = self._continuity_slot_specs[free_slot]
+        vd_spec, short_edge = self._resolve_app_cast_display()
+        start_arg = ("+" + pkg) if self.settings.app_cast_force_relaunch else pkg
+        short_label = pkg.rsplit(".", 1)[-1] or pkg
+
+        child = PhoneMirrorWindow(
+            always_on_top=self.settings.phone_mirror_always_on_top,
+            is_child=True,
+        )
+        child.child_closed.connect(self._on_continuity_child_closed)
+        child.input_activity.connect(self._on_phone_input_activity)
+
+        # Cascade window position cleanly beside the main PhoneMirrorWindow
+        base_pos = self._phone_win.pos()
+        offset_x = self._phone_win.width() + 18 + free_slot * 48
+        offset_y = free_slot * 36
+        child.move(base_pos.x() + offset_x, base_pos.y() + offset_y)
+
+        self._continuity_slots[free_slot] = child
+        child.start_mirror(
+            serial=serial,
+            bitrate_mbps=self.settings.phone_mirror_bitrate_mbps,
+            max_fps=self.settings.phone_mirror_max_fps,
+            max_size=0,
+            source_tag="app_cast",
+            local_port=port,
+            scid=scid,
+            new_display=vd_spec,
+            start_app=start_arg,
+            app_title=short_label,
+            app_package=pkg,
+            vd_name=vd_name,
+            lock_orientation=True,
+            follow_window_aspect=True,
+            target_short_edge=short_edge,
+        )
+        # Return physical phone Display 0 to Home so the app stays exclusively in its PC window
+        QTimer.singleShot(450, self._phone_win.send_home_on_device)
+        InfoBar.success(
+            "已在新窗口打开",
+            f"「{short_label}」已流转到独立虚拟屏（当前 {1 + len(self._continuity_slots)}/3 窗口，拖拽边缘可自由调整比例）",
+            duration=3500,
+            parent=self,
+        )
 
     def _enter_phone_mirror(self, force_source: str | None = None) -> None:
-        source = force_source or self.settings.phone_mirror_source or "auto"
+        source = force_source or self.settings.phone_mirror_source or "scrcpy"
+        if source == "app_cast":
+            source = "scrcpy"
         if source != "android_cast" and not self._usb_serial:
             serials = list_devices()
             if serials:
@@ -394,6 +505,7 @@ class MainWindow(FluentWindow):
         if source == "android_cast" or (source == "auto" and not self._usb_serial):
             if not self._connected:
                 raise RuntimeError("安卓原生投屏（选择应用投屏）需要先连接手机端 App")
+            self._close_all_continuity_windows()
             max_sz = self._resolve_phone_mirror_max_size() or max(self._tablet_w, self._tablet_h, 1920)
             self._phone_win.start_android_cast(self.host.send_json)
             self.host.send_json({
@@ -407,33 +519,11 @@ class MainWindow(FluentWindow):
 
         if not self._usb_serial:
             raise RuntimeError(
-                "scrcpy / 应用流转模式需要已授权的 ADB 设备（USB 或无线调试 ADB）；"
+                "scrcpy 模式需要已授权的 ADB 设备（USB 或无线调试 ADB）；"
                 "或切换为「安卓应用投屏」以无线免 ADB 使用。"
             )
         if self._connected:
             self.host.send_json({"t": "phone_cast", "action": "stop"})
-
-        if source == "app_cast":
-            if self._apps_loaded_serial != self._usb_serial:
-                self.refresh_android_apps()
-            vd_spec, short_edge = self._resolve_app_cast_display()
-            pkg = self.settings.app_cast_package.strip()
-            start_arg = (
-                ("+" + pkg) if (pkg and self.settings.app_cast_force_relaunch) else pkg
-            )
-            self._phone_win.start_mirror(
-                serial=self._usb_serial,
-                bitrate_mbps=self.settings.phone_mirror_bitrate_mbps,
-                max_fps=self.settings.phone_mirror_max_fps,
-                max_size=0,  # virtual display already uses the exact tier resolution!
-                source_tag="app_cast",
-                new_display=vd_spec,
-                start_app=start_arg,
-                app_title=self.settings.app_cast_label or pkg or "虚拟桌面",
-                follow_window_aspect=self.settings.app_cast_tablet_mode,
-                target_short_edge=short_edge,
-            )
-            return
 
         self._phone_win.start_mirror(
             serial=self._usb_serial,
@@ -441,17 +531,19 @@ class MainWindow(FluentWindow):
             max_fps=self.settings.phone_mirror_max_fps,
             max_size=self._resolve_phone_mirror_max_size(),
             source_tag="scrcpy",
+            local_port=27183,
+            scid=0x1A2B3C4D,
         )
 
     def _on_phone_source_switch(self, source: str) -> None:
-        if source not in ("scrcpy", "android_cast", "app_cast", "auto"):
+        if source == "app_cast":
+            source = "scrcpy"
+        if source not in ("scrcpy", "android_cast", "auto"):
             return
         self.settings.phone_mirror_source = source
         self.settings.save()
         self.settings_page.load_from_settings(self.settings)
         self.conn_page.sync_protocol_controls(self.settings.protocol, source)
-        if source == "app_cast" and self._usb_serial and self._apps_loaded_serial != self._usb_serial:
-            self.refresh_android_apps()
         if self._connected:
             self.host.send_json({"t": "stream_params", **self.settings.to_wire_params()})
         if self._mode == Mode.PHONE_MIRROR:
@@ -479,7 +571,8 @@ class MainWindow(FluentWindow):
             self.set_mode(Mode.CLOSED)
 
     def _on_cleanup_android_vd(self) -> None:
-        """Force-close Android virtual display (scrcpy-server) on request from Android."""
+        """Force-close ALL Android virtual displays (scrcpy-server) on request from Android."""
+        self._close_all_continuity_windows()
         if self._mode == Mode.PHONE_MIRROR:
             self.conn_page.select_mode(Mode.CLOSED.value)
             self.set_mode(Mode.CLOSED)
@@ -945,6 +1038,7 @@ class MainWindow(FluentWindow):
         self._stop_stream_hosts()
         self.share.leave()
         self._leave_extend()
+        self._close_all_continuity_windows()
         self._phone_win.stop_mirror()
         self._phone_win.hide()
         self._mode = Mode.CLOSED
@@ -1043,6 +1137,7 @@ class MainWindow(FluentWindow):
     def quit_app(self) -> None:
         self.clipboard.stop()
         self._stop_stream_hosts()
+        self._close_all_continuity_windows()
         self._phone_win.stop_mirror()
         self._leave_extend()
         self.share.leave()

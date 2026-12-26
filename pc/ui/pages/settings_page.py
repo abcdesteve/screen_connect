@@ -242,10 +242,10 @@ class SettingsPage(QWidget):
         sl.addLayout(pm_row)
 
         # ---- Single-App Continuity: Independent Tablet / Custom-Aspect Toggle ----
-        sl.addWidget(StrongBodyLabel("应用流转（独立虚拟屏 · 不占手机屏幕）", misc_card))
+        sl.addWidget(StrongBodyLabel("应用流转新窗口（在手机镜像顶部点击「↗ 新窗口打开」，最多同时 3 个窗口）", misc_card))
 
         ac_toggle_row = QHBoxLayout()
-        ac_toggle_row.addWidget(BodyLabel("启用平板适配 / 跟随 PC 窗口比例（实验性）", misc_card))
+        ac_toggle_row.addWidget(BodyLabel("新窗口启用平板适配（sw≥600dp · 实验性）", misc_card))
         self.ac_tablet_switch = SwitchButton(misc_card)
         self.ac_tablet_switch.checkedChanged.connect(self._on_app_cast_control_changed)
         ac_toggle_row.addWidget(self.ac_tablet_switch)
@@ -253,8 +253,8 @@ class SettingsPage(QWidget):
         sl.addLayout(ac_toggle_row)
 
         ac_warn = BodyLabel(
-            "开启后：拖动 PC 投屏窗口边缘可实时动态调整安卓虚拟屏比例与横竖屏布局，"
-            "系统会自动匹配平板 DPI（sw≥600dp）触发大屏双栏；关闭则按手机竖屏比例安全运行。",
+            "所有「↗ 新窗口打开」的流转虚拟屏均不受手机陀螺仪控制，拖动 PC 窗口边缘即可实时改变比例与横竖屏；"
+            "开启平板适配后默认横屏打开并匹配平板 DPI（sw≥600dp）触发双栏，关闭则以手机竖屏布局安全启动。",
             misc_card,
         )
         ac_warn.setWordWrap(True)
@@ -369,7 +369,7 @@ class SettingsPage(QWidget):
         """Auto-persist App Continuity switches/combos immediately so switching back
         to Home never resets unsaved toggles."""
         self._sync_app_cast_ui()
-        if self._loading or self._running_locked:
+        if self._loading:
             return
         s = self._win.settings
         s.app_cast_tablet_mode = self.ac_tablet_switch.isChecked()
@@ -414,15 +414,14 @@ class SettingsPage(QWidget):
         self.rdp_pass_edit.setEnabled(not locked)
         self.pm_res_combo.setEnabled(not locked)
         self.pm_bitrate_spin.setEnabled(not locked)
-        self.ac_tablet_switch.setEnabled(not locked)
+        self.ac_tablet_switch.setEnabled(True)  # new continuity windows can toggle tablet mode anytime!
         self.extend_res_combo.setEnabled(not locked)
         self.extend_hz_spin.setEnabled(not locked)
         self._sync_app_cast_ui()
 
     def _sync_app_cast_ui(self) -> None:
-        enabled = not self._running_locked
-        self.ac_res_combo.setEnabled(enabled)
-        self.ac_aspect_combo.setEnabled(enabled and self.ac_tablet_switch.isChecked())
+        self.ac_res_combo.setEnabled(True)
+        self.ac_aspect_combo.setEnabled(self.ac_tablet_switch.isChecked())
         self._update_ac_sw_hint()
 
     def _update_ac_sw_hint(self) -> None:
@@ -460,13 +459,13 @@ class SettingsPage(QWidget):
             s.rdp_password = self.rdp_pass_edit.text() or "screenconnect"
             s.phone_mirror_resolution = self.pm_res_combo.currentData() or "1080p"
             s.phone_mirror_bitrate_mbps = self.pm_bitrate_spin.value()
-            s.app_cast_tablet_mode = self.ac_tablet_switch.isChecked()
-            s.app_cast_resolution = self.ac_res_combo.currentData() or "1080p"
-            s.app_cast_aspect = self.ac_aspect_combo.currentData() or "16:9"
             s.extend_resolution = self.extend_res_combo.currentData() or "1080p"
             ew, eh = compute_aspect_dimensions(s.extend_resolution, "16:9")
             s.extend_w, s.extend_h = ew, eh
             s.extend_hz = self.extend_hz_spin.value()
+        s.app_cast_tablet_mode = self.ac_tablet_switch.isChecked()
+        s.app_cast_resolution = self.ac_res_combo.currentData() or "1080p"
+        s.app_cast_aspect = self.ac_aspect_combo.currentData() or "16:9"
         s.app_cast_force_relaunch = self.ac_relaunch_switch.isChecked()
         s.ime_mode = self.ime_combo.currentData() or ImeMode.ANDROID.value
         s.phone_mirror_always_on_top = self.pm_top_switch.isChecked()

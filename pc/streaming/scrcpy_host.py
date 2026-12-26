@@ -72,18 +72,25 @@ def _detect_scrcpy_jar_version(jar_path: Path) -> str:
     return SCRCPY_VERSION
 
 
-def kill_scrcpy_server(serial: str) -> bool:
-    """Force-terminate any lingering `scrcpy-server` process on Android and nudge
-    Display 0 focus back so physical side-swipe gestures work normally."""
+def kill_scrcpy_server(serial: str, scid: int | None = None) -> bool:
+    """Force-terminate lingering `scrcpy-server` process(es) on Android.
+
+    When `scid` is provided, terminates ONLY that specific scrcpy instance (so
+    closing one App Continuity window never kills the main mirror or sibling
+    continuity windows). When `scid` is None, terminates ALL scrcpy instances
+    and nudges Display 0 focus back.
+    """
     if not serial:
         return False
+    pattern = f"scid={scid:08x}" if scid is not None else "com.genymobile.scrcpy.Server"
+    rm_prefix = "" if scid is not None else f"rm -f {ANDROID_KILL_VD_MARKER}; "
     r = run_adb(
         [
             "shell",
-            f"rm -f {ANDROID_KILL_VD_MARKER}; "
-            "pkill -TERM -f com.genymobile.scrcpy.Server 2>/dev/null; "
-            "sleep 0.25; "
-            "pkill -KILL -f com.genymobile.scrcpy.Server 2>/dev/null; "
+            f"{rm_prefix}"
+            f"pkill -TERM -f '{pattern}' 2>/dev/null; "
+            "sleep 0.2; "
+            f"pkill -KILL -f '{pattern}' 2>/dev/null; "
             "input -d 0 keyevent 0 2>/dev/null; "
             "true",
         ],
@@ -91,7 +98,7 @@ def kill_scrcpy_server(serial: str) -> bool:
         timeout=5.0,
     )
     ok = r is not None and r.returncode == 0
-    log.info("kill_scrcpy_server(%s) -> %s", serial, ok)
+    log.info("kill_scrcpy_server(%s, scid=%s) -> %s", serial, f"{scid:08x}" if scid is not None else "ALL", ok)
     return ok
 
 
@@ -154,9 +161,12 @@ class ScrcpyHost:
         max_fps: int = 60,
         max_size: int = 1920,
         local_port: int = 27183,
+        scid: int = 0x1A2B3C4D,
         new_display: str = "",
         start_app: str = "",
         app_title: str = "",
+        vd_name: str = "",
+        lock_orientation: bool = False,
     ) -> None:
         self._serial = serial
         self._on_frame = on_frame
@@ -166,9 +176,12 @@ class ScrcpyHost:
         self._max_fps = max(10, min(120, max_fps))
         self._max_size = 0 if max_size <= 0 else max(360, int(max_size))
         self._local_port = local_port
+        self._scid = int(scid) & 0x7FFFFFFF
         self._new_display = new_display.strip()
         self._start_app = start_app.strip()
         self._app_title = app_title.strip()
+        self._vd_name = vd_name.strip()
+        self._lock_orientation = bool(lock_orientation)
 
         self._stop = threading.Event()
         self._proc: subprocess.Popen | None = None
@@ -224,8 +237,9 @@ class ScrcpyHost:
                     except Exception:
                         pass
         if self._new_display:
-            # Belt-and-suspenders: ensure zero orphan scrcpy-server VirtualDisplay remains
-            kill_scrcpy_server(self._serial)
+            # Belt-and-suspenders: ensure ONLY this scid's VirtualDisplay is cleaned up
+            # (never kill sibling continuity windows or the main phone mirror!)
+            kill_scrcpy_server(self._serial, scid=self._scid)
         remove_forward(self._serial, self._local_port)
 
     # ---- control injection (Android 3-button nav + touch + keyboard) --------
@@ -339,7 +353,7 @@ class ScrcpyHost:
             if not push_file(self._serial, str(SCRCPY_SERVER_LOCAL), SCRCPY_SERVER_REMOTE):
                 raise RuntimeError("adb push scrcpy-server 失败")
 
-            scid = 0x1A2B3C4D
+            scid = self._scid
             socket_name = f"localabstract:scrcpy_{scid:08x}"
             if not setup_forward(self._serial, self._local_port, socket_name):
                 raise RuntimeError("adb forward scrcpy 端口失败")
@@ -348,9 +362,9 @@ class ScrcpyHost:
             adb_exe = find_adb()
             assert adb_exe is not None
 
-            # Clean up any prior orphan scrcpy-server VirtualDisplay before starting
+            # Clean up any prior orphan instance occupying this exact scid ONLY
             if self._new_display:
-                kill_scrcpy_server(self._serial)
+                kill_scrcpy_server(self._serial, scid=scid)
 
             srv_args = [
                 ver,
@@ -377,32 +391,41 @@ class ScrcpyHost:
                     "vd_destroy_content=true",
                     "vd_system_decorations=false",
                 ])
+                if self._vd_name:
+                    srv_args.append(f"vd_name={self._vd_name}")
+                if self._lock_orientation:
+                    # Lock capture orientation to 0° so the virtual display is 100% controlled
+                    # by the PC window's WxH dimensions (never rotated by phone gyroscope!).
+                    srv_args.append("capture_orientation=@0")
 
             # Wrap scrcpy-server in an on-device POSIX sh watchdog:
             #  1. Instant self-destruct on stdin EOF (PC stop / crash / USB cable yank!)
-            #  2. Instant self-destruct when Android App writes ANDROID_KILL_VD_MARKER
-            #     (works completely offline even after unplugging USB!)
+            #  2. Instant self-destruct when Android App writes a newer ANDROID_KILL_VD_MARKER
+            #     (timestamp comparison allows multiple concurrent continuity windows to all
+            #      react cleanly to one offline "force close" tap without colliding!)
             joined_args = " ".join(srv_args)
+            ts_file = f"/data/local/tmp/.sc_ts_{scid:08x}"
             shell_script = (
                 f"KILL_FILE={ANDROID_KILL_VD_MARKER}; "
-                "rm -f \"$KILL_FILE\" 2>/dev/null; "
+                f"TS_FILE={ts_file}; "
+                "touch \"$TS_FILE\" 2>/dev/null; "
                 f"CLASSPATH={SCRCPY_SERVER_REMOTE} app_process / com.genymobile.scrcpy.Server {joined_args} & "
                 "PID=$!; "
                 "( while kill -0 $PID 2>/dev/null; do "
-                "if [ -f \"$KILL_FILE\" ]; then "
-                "rm -f \"$KILL_FILE\" 2>/dev/null; "
+                "if [ -f \"$KILL_FILE\" ] && [ \"$KILL_FILE\" -nt \"$TS_FILE\" ]; then "
                 "kill -TERM $PID 2>/dev/null; sleep 0.3; kill -KILL $PID 2>/dev/null; "
                 "break; fi; sleep 0.5; done ) & "
                 "WPID=$!; "
                 "cat >/dev/null 2>&1; "
                 "kill -TERM $PID 2>/dev/null; sleep 0.25; kill -KILL $PID 2>/dev/null; "
                 "kill -TERM $WPID 2>/dev/null; "
+                "rm -f \"$TS_FILE\" 2>/dev/null; "
                 "wait $PID 2>/dev/null"
             )
             cmd = [adb_exe, "-s", self._serial, "shell", shell_script]
             log.info(
-                "Starting scrcpy-server v%s on %s (new_display=%r, start_app=%r)",
-                ver, self._serial, self._new_display, self._start_app,
+                "Starting scrcpy-server v%s on %s (scid=%08x port=%d new_display=%r start_app=%r)",
+                ver, self._serial, scid, self._local_port, self._new_display, self._start_app,
             )
             self._proc = subprocess.Popen(
                 cmd,

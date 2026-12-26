@@ -232,3 +232,69 @@ def get_device_resolution(serial: str) -> tuple[int, int] | None:
                 except ValueError:
                     pass
     return None
+
+
+_LAUNCHER_PACKAGES = frozenset({
+    "com.hihonor.android.launcher",
+    "com.huawei.android.launcher",
+    "com.android.launcher",
+    "com.android.launcher3",
+    "com.google.android.apps.nexuslauncher",
+    "com.miui.home",
+    "com.oppo.launcher",
+    "com.coloros.launcher",
+    "com.bbk.launcher2",
+    "com.sec.android.app.launcher",
+    "com.oneplus.launcher",
+    "com.android.systemui",
+})
+
+
+def get_foreground_package(serial: str) -> str | None:
+    """Detect the current foreground Android app package on physical Display 0.
+
+    Returns the package name (e.g. 'com.tencent.mm'), or None if the phone is
+    currently on the home launcher / lockscreen or ADB query fails.
+    """
+    import re
+
+    if not serial:
+        return None
+
+    # 1. Primary: `dumpsys activity activities` — inspect Display #0 section first
+    r = run_adb(["shell", "dumpsys", "activity", "activities"], serial=serial, timeout=5.0)
+    if r and r.stdout:
+        text = r.stdout
+        # Extract Display #0 block if multi-display output is present
+        disp0 = text
+        m_d0 = re.search(r"Display #0\b(.*?)(?:Display #[1-9]\d*\b|\Z)", text, re.S)
+        if m_d0:
+            disp0 = m_d0.group(1)
+        for pat in (
+            r"topResumedActivity=ActivityRecord\{[^\s]+\s+\w+\s+([A-Za-z0-9_.]+)/",
+            r"mResumedActivity:\s*ActivityRecord\{[^\s]+\s+\w+\s+([A-Za-z0-9_.]+)/",
+            r"ResumedActivity:\s*ActivityRecord\{[^\s]+\s+\w+\s+([A-Za-z0-9_.]+)/",
+            r"mFocusedApp=ActivityRecord\{[^\s]+\s+\w+\s+([A-Za-z0-9_.]+)/",
+        ):
+            for chunk in (disp0, text):
+                m = re.search(pat, chunk)
+                if m:
+                    pkg = m.group(1).strip()
+                    if pkg and pkg not in _LAUNCHER_PACKAGES:
+                        return pkg
+                    if pkg in _LAUNCHER_PACKAGES and chunk is disp0:
+                        return None
+
+    # 2. Fallback: `dumpsys window displays` (mCurrentFocus on Display 0)
+    r2 = run_adb(["shell", "dumpsys", "window", "displays"], serial=serial, timeout=4.0)
+    if r2 and r2.stdout:
+        for pat in (
+            r"mCurrentFocus=Window\{[^\}]+\s+([A-Za-z0-9_.]+)/",
+            r"mFocusedApp=ActivityRecord\{[^\s]+\s+\w+\s+([A-Za-z0-9_.]+)/",
+        ):
+            m = re.search(pat, r2.stdout)
+            if m:
+                pkg = m.group(1).strip()
+                if pkg and pkg not in _LAUNCHER_PACKAGES:
+                    return pkg
+    return None

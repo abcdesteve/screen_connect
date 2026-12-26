@@ -105,7 +105,11 @@ class RdpStreamEngine(
                 override fun onConnected(width: Int, height: Int) {
                     this@RdpStreamEngine.width = width
                     this@RdpStreamEngine.height = height
-                    entry.surfaceTexture().setDefaultBufferSize(width, height)
+                    // Do NOT call surfaceTexture.setDefaultBufferSize() while AMediaCodec
+                    // actively owns the Surface — MediaCodec manages buffer geometry via
+                    // SPS/PPS reconfiguration; mutating default buffer size mid-stream on
+                    // Android 15-17 can stall/blackout the SurfaceTexture consumer!
+                    NativeLogBridge.info("RDP", "EGFX 画布尺寸更新", "${width}x$height")
                     onEvent(mapOf("type" to "connected", "protocol" to "rdp", "w" to width, "h" to height))
                 }
 
@@ -113,18 +117,20 @@ class RdpStreamEngine(
                     if (width != this@RdpStreamEngine.width || height != this@RdpStreamEngine.height) {
                         this@RdpStreamEngine.width = width
                         this@RdpStreamEngine.height = height
-                        entry.surfaceTexture().setDefaultBufferSize(width, height)
+                        NativeLogBridge.info("RDP", "解码帧尺寸变化", "${width}x$height fps=$fps")
                     }
                     onEvent(mapOf("type" to "stats", "protocol" to "rdp", "fps" to fps, "w" to width, "h" to height))
                 }
 
                 override fun onError(message: String) {
                     Log.e(TAG, "RDP error: $message")
+                    NativeLogBridge.error("RDP", "RDP 串流错误", message)
                     onEvent(mapOf("type" to "error", "protocol" to "rdp", "msg" to message))
                 }
 
                 override fun onDisconnected(reason: String) {
                     Log.i(TAG, "RDP disconnected: $reason")
+                    NativeLogBridge.warn("RDP", "RDP 断开", reason)
                     onEvent(mapOf("type" to "disconnected", "protocol" to "rdp", "reason" to reason))
                 }
             },

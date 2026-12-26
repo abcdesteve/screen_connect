@@ -298,11 +298,21 @@ class PhoneMirrorWindow(QWidget):
     _meta_ready = Signal(str, int, int)
     _error_ready = Signal(str)
     closed_by_user = Signal()
+    child_closed = Signal(object)          # emitted by child continuity windows
+    open_in_new_window = Signal()          # main mirror top bar "↗ 新窗口打开" button
     source_switch_requested = Signal(str)  # "scrcpy" | "android_cast"
     input_activity = Signal(str)           # "mouse" | "keyboard"
 
-    def __init__(self, always_on_top: bool = True, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        always_on_top: bool = True,
+        *,
+        is_child: bool = False,
+        parent: QWidget | None = None,
+    ) -> None:
         super().__init__(parent)
+        self._is_child = is_child
+        self.app_package: str = ""
         self._scrcpy: ScrcpyHost | None = None
         self._cast_decoder: _AndroidCastDecoder | None = None
         self._ws_sender: Callable[[dict], None] | None = None
@@ -322,7 +332,7 @@ class PhoneMirrorWindow(QWidget):
         self._resize_timer.setInterval(280)
         self._resize_timer.timeout.connect(self._apply_window_aspect_to_vd)
 
-        self.setWindowTitle("ScreenConnect · 手机镜像")
+        self.setWindowTitle("ScreenConnect · 应用流转" if is_child else "ScreenConnect · 手机镜像")
         self.resize(360, 760)
         self._apply_topmost_flag(always_on_top, re_show=False)
 
@@ -330,7 +340,7 @@ class PhoneMirrorWindow(QWidget):
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
 
-        # ---- top toolbar (title + Always-On-Top pin button; protocol switching lives on Home) ----
+        # ---- top toolbar (title + optional "↗ 新窗口打开" + Always-On-Top pin button) ----
         top_bar = QWidget(self)
         top_bar.setFixedHeight(self._top_bar_h)
         top_bar.setStyleSheet("background-color: #1e1e1e; color: #f0f0f0;")
@@ -338,9 +348,21 @@ class PhoneMirrorWindow(QWidget):
         tl.setContentsMargins(10, 4, 10, 4)
         tl.setSpacing(6)
 
-        self._title_lbl = QLabel("手机镜像 · 等待连接", top_bar)
+        self._title_lbl = QLabel("应用流转 · 连接中…" if is_child else "手机镜像 · 等待连接", top_bar)
         self._title_lbl.setStyleSheet("font-weight: 600; font-size: 12px;")
         tl.addWidget(self._title_lbl, 1)
+
+        self._new_win_btn = QPushButton("↗ 新窗口打开", top_bar)
+        self._new_win_btn.setToolTip("将手机当前前台应用放到独立虚拟屏新窗口（最多同时运行 3 个窗口，含主投屏）")
+        self._new_win_btn.setFixedHeight(26)
+        self._new_win_btn.setStyleSheet(
+            "QPushButton { background: #2d5a88; color: #fff; border-radius: 5px; padding: 0 8px; font-size: 11px; }"
+            "QPushButton:hover { background: #366da3; }"
+            "QPushButton:disabled { background: #3a3a3a; color: #888; }"
+        )
+        self._new_win_btn.clicked.connect(self.open_in_new_window.emit)
+        self._new_win_btn.setVisible(False)
+        tl.addWidget(self._new_win_btn)
 
         self._pin_btn = QPushButton("📌 已置顶" if always_on_top else "置顶", top_bar)
         self._pin_btn.setCheckable(True)
@@ -415,7 +437,15 @@ class PhoneMirrorWindow(QWidget):
             self._ws_sender({"t": "vnav", "action": action})
 
     def _update_source_buttons(self) -> None:
-        pass
+        self._new_win_btn.setVisible((not self._is_child) and self._active_source == "scrcpy")
+
+    def set_new_window_busy(self, busy: bool) -> None:
+        self._new_win_btn.setEnabled(not busy)
+        self._new_win_btn.setText("识别中…" if busy else "↗ 新窗口打开")
+
+    def send_home_on_device(self) -> None:
+        if self._scrcpy is not None:
+            self._scrcpy.send_nav_home()
 
     def start_mirror(
         self,
@@ -425,26 +455,31 @@ class PhoneMirrorWindow(QWidget):
         max_size: int = 1920,
         *,
         source_tag: str = "scrcpy",
+        local_port: int = 27183,
+        scid: int = 0x1A2B3C4D,
         new_display: str = "",
         start_app: str = "",
         app_title: str = "",
+        app_package: str = "",
+        vd_name: str = "",
+        lock_orientation: bool = False,
         follow_window_aspect: bool = False,
         target_short_edge: int = 1080,
     ) -> None:
         self.stop_mirror()
         self._active_source = source_tag
+        self.app_package = app_package.strip()
         self._follow_window_aspect = bool(follow_window_aspect and new_display)
         self._target_short_edge = max(360, min(2160, int(target_short_edge)))
         self._last_requested_vd_size = (0, 0)
         self._update_source_buttons()
         if source_tag == "app_cast":
-            label = app_title or "虚拟桌面"
+            label = app_title or app_package or "虚拟桌面"
+            self.setWindowTitle(f"ScreenConnect · 应用流转 · {label}")
             self._title_lbl.setText(f"应用流转 · {label} · 连接中…")
             self._canvas.set_placeholder(
                 f"正在手机独立虚拟屏启动「{label}」…\n\n"
-                + ("提示：拖动此窗口边缘可实时改变安卓虚拟屏比例与横竖屏布局"
-                   if self._follow_window_aspect
-                   else "提示：此应用仅在电脑窗口显示，手机屏幕可正常使用其他应用")
+                "提示：此窗口不受手机陀螺仪控制，拖动窗口边缘即可实时改变比例与横竖屏布局"
             )
         else:
             self._title_lbl.setText(f"scrcpy · 连接 {serial}…")
@@ -457,9 +492,13 @@ class PhoneMirrorWindow(QWidget):
             bitrate_mbps=bitrate_mbps,
             max_fps=max_fps,
             max_size=max_size,
+            local_port=local_port,
+            scid=scid,
             new_display=new_display,
             start_app=start_app,
             app_title=app_title,
+            vd_name=vd_name,
+            lock_orientation=lock_orientation,
         )
         self._scrcpy = host
         self._canvas.set_scrcpy(host)
@@ -642,5 +681,8 @@ class PhoneMirrorWindow(QWidget):
 
     def closeEvent(self, event) -> None:
         self.stop_mirror()
-        self.closed_by_user.emit()
+        if self._is_child:
+            self.child_closed.emit(self)
+        else:
+            self.closed_by_user.emit()
         super().closeEvent(event)

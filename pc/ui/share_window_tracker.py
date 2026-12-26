@@ -41,6 +41,7 @@ DWMWA_CLOAKED = 14
 GWL_EXSTYLE = -20
 WS_EX_TRANSPARENT = 0x00000020
 WS_EX_TOOLWINDOW = 0x00000080
+WS_EX_LAYERED = 0x00080000
 WS_EX_NOACTIVATE = 0x08000000
 PW_RENDERFULLCONTENT = 0x00000002
 SRCCOPY = 0x00CC0020
@@ -148,7 +149,10 @@ def enumerate_vdd_windows(
         if not user32.IsWindowVisible(hwnd) or user32.IsIconic(hwnd):
             return True
         exstyle = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
-        if exstyle & (WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT):
+        # Skip tool windows and click-through layered overlays, NOT regular desktop windows
+        if (exstyle & WS_EX_TOOLWINDOW) or (
+            (exstyle & WS_EX_LAYERED) and (exstyle & WS_EX_TRANSPARENT)
+        ):
             return True
         if _is_cloaked(hwnd):
             return True
@@ -303,6 +307,13 @@ class ShareWindowTracker:
         with self._lock:
             self._vdd_rect = vdd_rect
             self._last_layout_sig = ""  # force layout refresh on rotation/resize
+            self._last_frame_hash.clear()
+
+    def force_refresh(self) -> None:
+        """Re-send current floating window list and frames (e.g. right after Android enters share mode)."""
+        with self._lock:
+            self._last_layout_sig = ""
+            self._last_frame_hash.clear()
 
     def stop(self) -> None:
         self._stop.set()
@@ -367,7 +378,15 @@ class ShareWindowTracker:
             ]
             sig = repr(payload)
             if sig != self._last_layout_sig:
+                prev_empty = not self._last_layout_sig or self._last_layout_sig == "[]"
                 self._last_layout_sig = sig
+                if wins or not prev_empty:
+                    log.info(
+                        "share_windows updated (%d): %s (vdd=%s)",
+                        len(wins),
+                        [(w.title[:24], w.nx, w.ny, w.nw, w.nh) for w in wins[:4]],
+                        rect,
+                    )
                 self._host.send_json({"t": "share_windows", "windows": payload})
                 # Prune hashes of closed/departed windows
                 live_ids = {w.hwnd for w in wins}

@@ -13,7 +13,9 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_MODE_ROTATION_IDENTITY, DXGI_SAMPLE_DESC,
+};
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
     IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource,
@@ -154,6 +156,21 @@ impl DxgiState {
                 let output_w = (r.right - r.left).max(1) as u32;
                 let output_h = (r.bottom - r.top).max(1) as u32;
 
+                // When an output (such as Parsec VDD in Portrait DMDO_90) is rotated,
+                // IDXGIOutputDuplication often delivers textures in unrotated panel
+                // orientation (e.g. 1920x1080) while DesktopCoordinates is 1080x1920,
+                // causing CopyResource into a 1080x1920 staging texture to silently
+                // fail and produce solid black frames! Fall back to GDI BitBlt on
+                // rotated outputs, which always captures upright desktop pixels cleanly.
+                if desc.Rotation != DXGI_MODE_ROTATION_IDENTITY {
+                    bail!(
+                        "DXGI output is rotated ({:?}, {}x{}); using GDI BitBlt for upright capture",
+                        desc.Rotation,
+                        output_w,
+                        output_h
+                    );
+                }
+
                 let feature_levels = [D3D_FEATURE_LEVEL_11_0];
                 let mut device = None;
                 let mut context = None;
@@ -265,6 +282,19 @@ impl DxgiState {
         let copy_result = (|| -> Result<()> {
             let resource = resource.context("AcquireNextFrame returned null resource")?;
             let tex: ID3D11Texture2D = resource.cast()?;
+            let mut tex_desc = D3D11_TEXTURE2D_DESC::default();
+            unsafe {
+                tex.GetDesc(&mut tex_desc);
+            }
+            if tex_desc.Width != self.output_w || tex_desc.Height != self.output_h {
+                bail!(
+                    "DXGI frame texture {}x{} != staging {}x{} (likely rotated); falling back to GDI",
+                    tex_desc.Width,
+                    tex_desc.Height,
+                    self.output_w,
+                    self.output_h
+                );
+            }
             unsafe {
                 self.context.CopyResource(&self.staging, &tex);
             }

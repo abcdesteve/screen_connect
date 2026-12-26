@@ -161,9 +161,14 @@ class ShareController:
         if self._on_ime_proxy_toggle:
             self._on_ime_proxy_toggle(False, "")
 
+    def force_window_refresh(self) -> None:
+        """Re-sync OS VDD rect and force ShareWindowTracker to re-send floating windows."""
+        self._refresh_vdd_rect_from_os()
+        self._tracker.force_refresh()
+
     def _start_cursor_poller(self) -> None:
         """60Hz GetCursorPos + GetAsyncKeyState safety poller so cursor crossover,
-        clicks, and drags work reliably even if Windows suppresses WH_MOUSE_LL."""
+        clicks, drags, and OS VDD rect sync work reliably even when mouse is idle."""
         self._stop_cursor_poller()
         self._poll_stop.clear()
 
@@ -171,10 +176,15 @@ class ShareController:
             last_pt = (-99999, -99999)
             last_l = False
             last_r = False
+            last_os_sync = time.monotonic() - 0.8  # first OS rect sync ~0.7s after enter()
             pt = _POINT()
             while not self._poll_stop.wait(0.016):
                 if self._vdd is None:
                     break
+                now_mono = time.monotonic()
+                if now_mono - last_os_sync >= 1.5:
+                    last_os_sync = now_mono
+                    self._refresh_vdd_rect_from_os()
                 if user32.GetCursorPos(ctypes.byref(pt)):
                     cur = (int(pt.x), int(pt.y))
                     if cur != last_pt:
