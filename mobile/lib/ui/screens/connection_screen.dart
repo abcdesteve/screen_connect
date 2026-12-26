@@ -21,6 +21,9 @@ class _ConnectionScreenState extends State<ConnectionScreen>
   final _permState = <String, bool?>{};
   bool _checking = false;
   bool _a11yDialogShown = false;
+  bool _shareDialogOpen = false;
+  String _lastMode = ConnectMode.closed;
+  List<String> _shareUnavailable = const [];
 
   @override
   void initState() {
@@ -32,6 +35,7 @@ class _ConnectionScreenState extends State<ConnectionScreen>
       DeviceOrientation.landscapeLeft,
       DeviceOrientation.landscapeRight,
     ]);
+    _lastMode = session.mode;
     _usbConnect();
     session.addListener(_onSessionChanged);
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -47,6 +51,17 @@ class _ConnectionScreenState extends State<ConnectionScreen>
   }
 
   void _onSessionChanged() {
+    final curMode = session.mode;
+    if (curMode != _lastMode) {
+      _lastMode = curMode;
+      if (session.connected && curMode == ConnectMode.share) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          _checkSharePermissionsOnEnter();
+        });
+      } else if (curMode != ConnectMode.share && _shareUnavailable.isNotEmpty) {
+        if (mounted) setState(() => _shareUnavailable = const []);
+      }
+    }
     if (session.connected) return;
     if (_usbStatus.value != '未搜索' && _usbStatus.value != '搜索中…') {
       _usbStatus.value = '未搜索';
@@ -98,19 +113,200 @@ class _ConnectionScreenState extends State<ConnectionScreen>
     await _checkPermissions(promptIfMissing: true);
   }
 
-  Future<void> _checkPermissions({bool promptIfMissing = false}) async {
-    setState(() => _checking = true);
+  Future<List<({String title, String impact, VoidCallback open})>>
+      _fetchMissingSharePermissions() async {
+    bool a11yEnabled = false;
+    bool a11yBound = false;
+    bool overlay = false;
+    bool imeEnabled = false;
     try {
       final r = await InputBridge.checkPermissions();
-      final a11yEnabled = r['accessibility'] == true;
-      final a11yBound = r['accessibilityBound'] == true;
-      _permState['accessibility'] = a11yEnabled && a11yBound;
-      _permState['overlay'] = r['overlay'];
-      _permState['imeEnabled'] = r['imeEnabled'];
-    } catch (_) {
-      _permState['accessibility'] =
-          _permState['overlay'] = _permState['imeEnabled'] = false;
+      a11yEnabled = r['accessibility'] == true;
+      a11yBound = r['accessibilityBound'] == true;
+      overlay = r['overlay'] == true;
+      imeEnabled = r['imeEnabled'] == true;
+    } catch (_) {}
+
+    _permState['accessibility'] = a11yEnabled && a11yBound;
+    _permState['overlay'] = overlay;
+    _permState['imeEnabled'] = imeEnabled;
+
+    final missing = <({String title, String impact, VoidCallback open})>[];
+    if (!(a11yEnabled && a11yBound)) {
+      missing.add((
+        title: a11yEnabled && !a11yBound
+            ? '无障碍服务（已开启但未绑定，请重新开关）'
+            : '无障碍服务',
+        impact: '鼠标虚拟光标、点击/长按/拖拽/滚轮操控安卓、右键返回及输入框焦点检测不可用',
+        open: InputBridge.openAccessibility,
+      ));
     }
+    if (!overlay) {
+      missing.add((
+        title: '悬浮窗权限（显示在其他应用上层）',
+        impact: '将 Windows 应用拖入安卓悬浮展示与反向触控不可用（部分机型光标也会受限）',
+        open: InputBridge.openOverlay,
+      ));
+    }
+    if (!imeEnabled) {
+      missing.add((
+        title: 'ScreenConnect 输入法',
+        impact: 'PC 键盘在共享模式下无法直接向安卓输入框键入中文与文本',
+        open: InputBridge.openIme,
+      ));
+    }
+    if (mounted && session.mode == ConnectMode.share) {
+      setState(() {
+        _shareUnavailable = missing.map((m) => '${m.title}：${m.impact}').toList();
+      });
+    }
+    return missing;
+  }
+
+  Future<void> _checkSharePermissionsOnEnter() async {
+    if (!mounted || _shareDialogOpen) return;
+    final initialMissing = await _fetchMissingSharePermissions();
+    if (!mounted || initialMissing.isEmpty) return;
+
+    _shareDialogOpen = true;
+    var currentMissing = initialMissing;
+    try {
+      final action = await showDialog<String>(
+        context: context,
+        barrierDismissible: false,
+        builder: (ctx) => StatefulBuilder(
+          builder: (ctx, setDlgState) => AlertDialog(
+            icon: const Icon(Icons.shield_outlined, size: 32),
+            title: const Text('共享模式权限检查'),
+            content: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text(
+                    '切换到共享模式需要以下权限，否则对应功能将无法使用：',
+                    style: TextStyle(fontSize: 13.5),
+                  ),
+                  const SizedBox(height: 12),
+                  for (final item in currentMissing) ...[
+                    Container(
+                      margin: const EdgeInsets.only(bottom: 10),
+                      padding: const EdgeInsets.all(10),
+                      decoration: BoxDecoration(
+                        borderRadius: BorderRadius.circular(8),
+                        color: Theme.of(ctx)
+                            .colorScheme
+                            .surfaceContainerHighest
+                            .withValues(alpha: 0.6),
+                      ),
+                      child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  item.title,
+                                  style: const TextStyle(
+                                    fontWeight: FontWeight.w600,
+                                    fontSize: 13.5,
+                                  ),
+                                ),
+                                const SizedBox(height: 3),
+                                Text(
+                                  item.impact,
+                                  style: Theme.of(ctx).textTheme.bodySmall,
+                                ),
+                              ],
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          FilledButton.tonal(
+                            onPressed: item.open,
+                            child: const Text('去开启'),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.of(ctx).pop('skip'),
+                child: const Text('跳过'),
+              ),
+              FilledButton(
+                onPressed: () async {
+                  final updated = await _fetchMissingSharePermissions();
+                  if (!ctx.mounted) return;
+                  if (updated.isEmpty) {
+                    Navigator.of(ctx).pop('granted');
+                  } else {
+                    setDlgState(() => currentMissing = updated);
+                  }
+                },
+                child: const Text('我已开启，重新检测'),
+              ),
+            ],
+          ),
+        ),
+      );
+
+      if (!mounted) return;
+      if (action == 'granted') {
+        setState(() => _shareUnavailable = const []);
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('共享模式所需权限已全部开启')),
+        );
+      } else if (action == 'skip') {
+        final stillMissing = await _fetchMissingSharePermissions();
+        if (!mounted || stillMissing.isEmpty) return;
+        await showDialog<void>(
+          context: context,
+          builder: (ctx) => AlertDialog(
+            icon: const Icon(Icons.warning_amber_rounded,
+                size: 32, color: Colors.orange),
+            title: const Text('已跳过权限 — 部分功能不可用'),
+            content: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text('由于未开启以下权限，当前共享模式中对应功能不可用：'),
+                  const SizedBox(height: 10),
+                  for (final item in stillMissing)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 8),
+                      child: Text('• ${item.title}：\n  ${item.impact}'),
+                    ),
+                  const SizedBox(height: 4),
+                  Text(
+                    '你随时可以在首页底部的「共享模式权限」卡片中重新开启。',
+                    style: Theme.of(ctx).textTheme.bodySmall,
+                  ),
+                ],
+              ),
+            ),
+            actions: [
+              FilledButton(
+                onPressed: () => Navigator.of(ctx).pop(),
+                child: const Text('我知道了'),
+              ),
+            ],
+          ),
+        );
+      }
+    } finally {
+      _shareDialogOpen = false;
+    }
+  }
+
+  Future<void> _checkPermissions({bool promptIfMissing = false}) async {
+    setState(() => _checking = true);
+    await _fetchMissingSharePermissions();
     if (!mounted) return;
     setState(() => _checking = false);
 
@@ -173,6 +369,66 @@ class _ConnectionScreenState extends State<ConnectionScreen>
                 ),
               const SizedBox(height: 12),
               const _ModeCard(),
+              if (session.mode == ConnectMode.share &&
+                  _shareUnavailable.isNotEmpty) ...[
+                const SizedBox(height: 12),
+                Card(
+                  elevation: 0,
+                  color: Theme.of(context).colorScheme.errorContainer,
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: Padding(
+                    padding: const EdgeInsets.all(14),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            Icon(
+                              Icons.warning_amber_rounded,
+                              size: 20,
+                              color: Theme.of(context)
+                                  .colorScheme
+                                  .onErrorContainer,
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: Text(
+                                '共享模式部分功能当前不可用',
+                                style: TextStyle(
+                                  fontWeight: FontWeight.w600,
+                                  color: Theme.of(context)
+                                      .colorScheme
+                                      .onErrorContainer,
+                                ),
+                              ),
+                            ),
+                            TextButton(
+                              onPressed: _checkSharePermissionsOnEnter,
+                              child: const Text('去开启'),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 6),
+                        for (final line in _shareUnavailable)
+                          Padding(
+                            padding: const EdgeInsets.only(bottom: 4),
+                            child: Text(
+                              '• $line',
+                              style: TextStyle(
+                                fontSize: 12.5,
+                                color: Theme.of(context)
+                                    .colorScheme
+                                    .onErrorContainer,
+                              ),
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                ),
+              ],
               const SizedBox(height: 16),
               _UsbCard(status: _usbStatus, onConnect: _usbConnect),
               const SizedBox(height: 16),
