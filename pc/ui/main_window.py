@@ -168,6 +168,7 @@ class MainWindow(FluentWindow):
         self.host.phone_cast_state.connect(self._phone_win.on_android_cast_state)
         self.host.phone_cast_requested.connect(self._on_phone_source_switch)
         self.host.inject_fallback.connect(self.share.handle_inject_fallback)
+        self.host.cleanup_android_vd.connect(self._on_cleanup_android_vd)
 
         # Periodic USB/ADB poll
         self._usb_timer = QTimer(self)
@@ -476,6 +477,25 @@ class MainWindow(FluentWindow):
         if self._mode == Mode.PHONE_MIRROR:
             self.conn_page.select_mode(Mode.CLOSED.value)
             self.set_mode(Mode.CLOSED)
+
+    def _on_cleanup_android_vd(self) -> None:
+        """Force-close Android virtual display (scrcpy-server) on request from Android."""
+        if self._mode == Mode.PHONE_MIRROR:
+            self.conn_page.select_mode(Mode.CLOSED.value)
+            self.set_mode(Mode.CLOSED)
+        else:
+            self._phone_win.stop_mirror()
+            self._phone_win.hide()
+        serial = self._usb_serial
+        if not serial:
+            serials = list_devices()
+            serial = serials[0] if serials else None
+        if serial:
+            from streaming.scrcpy_host import kill_scrcpy_server
+            threading.Thread(
+                target=kill_scrcpy_server, args=(serial,), daemon=True, name="kill-android-vd"
+            ).start()
+            InfoBar.info("已清理安卓虚拟屏", f"已强制终止 {serial} 上的虚拟屏进程", duration=3000, parent=self)
 
     # ---- PC Mirror / Extend dual-protocol streaming (RDP + Moonlight) -------
     def _stop_stream_hosts(self) -> None:

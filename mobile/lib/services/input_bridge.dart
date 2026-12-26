@@ -27,6 +27,7 @@ class InputBridge {
   static const _imeChannel = MethodChannel('screenconnect/ime');
   static const _phoneCastChannel = MethodChannel('screenconnect/phone_cast');
   static const _phoneCastFrames = EventChannel('screenconnect/phone_cast_frames');
+  static const _vdChannel = MethodChannel('screenconnect/vd');
 
   static StreamSubscription<String>? _penSub;
   static StreamSubscription<dynamic>? _streamSub;
@@ -328,6 +329,33 @@ class InputBridge {
   static Future<void> openAccessibility() => _invoke(_injectChannel, 'openAccessibility');
   static Future<void> openOverlay() => _invoke(_injectChannel, 'openOverlay');
   static Future<void> openIme() => _invoke(_injectChannel, 'openIme');
+
+  // ---- Android Virtual Display inspection & offline force-close ----
+  static Future<List<Map<String, dynamic>>> listVirtualDisplays() async {
+    try {
+      final raw = await _vdChannel.invokeMethod('list');
+      if (raw is List) {
+        return raw
+            .whereType<Map>()
+            .map((e) => Map<String, dynamic>.from(e))
+            .toList();
+      }
+    } catch (_) {}
+    return const [];
+  }
+
+  static Future<List<Map<String, dynamic>>> forceCloseVirtualDisplays() async {
+    try {
+      final raw = await _vdChannel.invokeMethod('forceClose');
+      if (raw is List) {
+        return raw
+            .whereType<Map>()
+            .map((e) => Map<String, dynamic>.from(e))
+            .toList();
+      }
+    } catch (_) {}
+    return const [];
+  }
 
   static Future<void> imeCommit(String text) =>
       _invoke(_imeChannel, 'commit', {'text': text});

@@ -29,6 +29,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRCPY_SERVER_LOCAL = REPO_ROOT / "tools" / "scrcpy-server"
 SCRCPY_SERVER_REMOTE = "/data/local/tmp/scrcpy-server.jar"
 SCRCPY_VERSION = "3.1"  # auto-probed from jar if needed; v5.2 jar also reads version arg
+ANDROID_KILL_VD_MARKER = "/sdcard/Android/data/com.screenconnect.client/files/.kill_vd"
 
 # Android KeyEvent keycodes
 AKEYCODE_HOME = 3
@@ -69,6 +70,28 @@ def _detect_scrcpy_jar_version(jar_path: Path) -> str:
     except Exception:
         pass
     return SCRCPY_VERSION
+
+
+def kill_scrcpy_server(serial: str) -> bool:
+    """Force-terminate any lingering `scrcpy-server` process on Android so no orphan
+    VirtualDisplay remains holding input/side-swipe focus."""
+    if not serial:
+        return False
+    r = run_adb(
+        [
+            "shell",
+            f"rm -f {ANDROID_KILL_VD_MARKER}; "
+            "pkill -TERM -f com.genymobile.scrcpy.Server 2>/dev/null; "
+            "sleep 0.25; "
+            "pkill -KILL -f com.genymobile.scrcpy.Server 2>/dev/null; "
+            "true",
+        ],
+        serial=serial,
+        timeout=5.0,
+    )
+    ok = r is not None and r.returncode == 0
+    log.info("kill_scrcpy_server(%s) -> %s", serial, ok)
+    return ok
 
 
 def list_android_apps(serial: str) -> list[tuple[str, str, bool]]:
@@ -179,16 +202,29 @@ class ScrcpyHost:
                     pass
         self._video_sock = None
         self._ctrl_sock = None
-        if self._proc is not None:
+        proc, self._proc = self._proc, None
+        if proc is not None:
+            # Closing stdin sends instant EOF to the on-device shell watchdog so
+            # scrcpy-server terminates cleanly and releases its VirtualDisplay!
+            if proc.stdin is not None:
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
             try:
-                self._proc.terminate()
-                self._proc.wait(timeout=2.0)
+                proc.wait(timeout=1.5)
             except Exception:
                 try:
-                    self._proc.kill()
+                    proc.terminate()
+                    proc.wait(timeout=1.0)
                 except Exception:
-                    pass
-            self._proc = None
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+        if self._new_display:
+            # Belt-and-suspenders: ensure zero orphan scrcpy-server VirtualDisplay remains
+            kill_scrcpy_server(self._serial)
         remove_forward(self._serial, self._local_port)
 
     # ---- control injection (Android 3-button nav + touch + keyboard) --------
@@ -310,10 +346,13 @@ class ScrcpyHost:
             ver = _detect_scrcpy_jar_version(SCRCPY_SERVER_LOCAL)
             adb_exe = find_adb()
             assert adb_exe is not None
-            cmd = [
-                adb_exe, "-s", self._serial, "shell",
-                f"CLASSPATH={SCRCPY_SERVER_REMOTE}",
-                "app_process", "/", "com.genymobile.scrcpy.Server", ver,
+
+            # Clean up any prior orphan scrcpy-server VirtualDisplay before starting
+            if self._new_display:
+                kill_scrcpy_server(self._serial)
+
+            srv_args = [
+                ver,
                 f"scid={scid:08x}",
                 "tunnel_forward=true",
                 "audio=false",
@@ -327,18 +366,42 @@ class ScrcpyHost:
                 "send_frame_meta=true",
             ]
             if self._new_display:
-                cmd.extend([
+                srv_args.extend([
                     f"new_display={self._new_display}",
                     "vd_destroy_content=true",
                     "vd_system_decorations=true",
                     "display_ime_policy=local",
                 ])
+
+            # Wrap scrcpy-server in an on-device POSIX sh watchdog:
+            #  1. Instant self-destruct on stdin EOF (PC stop / crash / USB cable yank!)
+            #  2. Instant self-destruct when Android App writes ANDROID_KILL_VD_MARKER
+            #     (works completely offline even after unplugging USB!)
+            joined_args = " ".join(srv_args)
+            shell_script = (
+                f"KILL_FILE={ANDROID_KILL_VD_MARKER}; "
+                "rm -f \"$KILL_FILE\" 2>/dev/null; "
+                f"CLASSPATH={SCRCPY_SERVER_REMOTE} app_process / com.genymobile.scrcpy.Server {joined_args} & "
+                "PID=$!; "
+                "( while kill -0 $PID 2>/dev/null; do "
+                "if [ -f \"$KILL_FILE\" ]; then "
+                "rm -f \"$KILL_FILE\" 2>/dev/null; "
+                "kill -TERM $PID 2>/dev/null; sleep 0.3; kill -KILL $PID 2>/dev/null; "
+                "break; fi; sleep 0.5; done ) & "
+                "WPID=$!; "
+                "cat >/dev/null 2>&1; "
+                "kill -TERM $PID 2>/dev/null; sleep 0.25; kill -KILL $PID 2>/dev/null; "
+                "kill -TERM $WPID 2>/dev/null; "
+                "wait $PID 2>/dev/null"
+            )
+            cmd = [adb_exe, "-s", self._serial, "shell", shell_script]
             log.info(
                 "Starting scrcpy-server v%s on %s (new_display=%r, start_app=%r)",
                 ver, self._serial, self._new_display, self._start_app,
             )
             self._proc = subprocess.Popen(
                 cmd,
+                stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,

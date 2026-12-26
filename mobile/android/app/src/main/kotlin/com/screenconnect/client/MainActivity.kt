@@ -4,6 +4,7 @@ import android.accessibilityservice.AccessibilityServiceInfo
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.hardware.display.DisplayManager
 import android.media.projection.MediaProjectionConfig
 import android.media.projection.MediaProjectionManager
 import android.net.ConnectivityManager
@@ -11,10 +12,15 @@ import android.net.LinkProperties
 import android.net.Network
 import android.net.Uri
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
+import android.util.DisplayMetrics
 import android.util.Log
+import android.view.Display
 import android.view.accessibility.AccessibilityManager
 import android.view.inputmethod.InputMethodManager
+import java.io.File
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.EventChannel
@@ -350,7 +356,63 @@ class MainActivity : FlutterActivity() {
             }
         }
 
+        // Android Virtual Display monitor & offline force-close trigger (scrcpy watchdog)
+        MethodChannel(messenger, "screenconnect/vd").setMethodCallHandler { call, result ->
+            when (call.method) {
+                "list" -> result.success(listExtraDisplays())
+                "forceClose" -> {
+                    triggerVirtualDisplayKill(result)
+                }
+                else -> result.notImplemented()
+            }
+        }
+
         Log.i("SC", "configureFlutterEngine complete: all channels registered")
+    }
+
+    private fun listExtraDisplays(): List<Map<String, Any>> {
+        val dm = getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager ?: return emptyList()
+        val out = ArrayList<Map<String, Any>>()
+        for (d in dm.displays) {
+            if (d.displayId == Display.DEFAULT_DISPLAY) continue
+            val mode = d.mode
+            out.add(
+                mapOf(
+                    "id" to d.displayId,
+                    "name" to (d.name ?: "VirtualDisplay #${d.displayId}"),
+                    "w" to (mode?.physicalWidth ?: 0),
+                    "h" to (mode?.physicalHeight ?: 0),
+                )
+            )
+        }
+        return out
+    }
+
+    private fun triggerVirtualDisplayKill(result: MethodChannel.Result) {
+        // 1. Write the on-device watchdog trigger file (works completely offline without USB/PC!)
+        runCatching {
+            val dir = getExternalFilesDir(null)
+            if (dir != null) {
+                dir.mkdirs()
+                File(dir, ".kill_vd").writeText(System.currentTimeMillis().toString())
+            }
+        }.onFailure { Log.w("SC.VD", "Failed writing .kill_vd marker: ${it.message}") }
+
+        // 2. Also stop our own PhoneCastService virtual display if running
+        runCatching { PhoneCastService.stop(this) }
+
+        // 3. Wait briefly for watchdog to kill scrcpy-server, then report remaining displays
+        Handler(Looper.getMainLooper()).postDelayed({
+            val remaining = listExtraDisplays()
+            // Clean up marker if no displays remain
+            if (remaining.isEmpty()) {
+                runCatching {
+                    val dir = getExternalFilesDir(null)
+                    if (dir != null) File(dir, ".kill_vd").delete()
+                }
+            }
+            result.success(remaining)
+        }, 700L)
     }
 
     private fun checkSharePermissions(): Map<String, Boolean> {

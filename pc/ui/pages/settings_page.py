@@ -70,6 +70,7 @@ class SettingsPage(QWidget):
         super().__init__()
         self._win = win
         self._running_locked = False
+        self._loading = False
         self._dl_relay = _DownloadRelay(self)
         self._dl_relay.progress.connect(self._on_dl_progress)
         self._dl_relay.finished.connect(self._on_dl_finished)
@@ -245,7 +246,7 @@ class SettingsPage(QWidget):
         ac_toggle_row = QHBoxLayout()
         ac_toggle_row.addWidget(BodyLabel("启用平板适配 / 跟随 PC 窗口比例（实验性）", misc_card))
         self.ac_tablet_switch = SwitchButton(misc_card)
-        self.ac_tablet_switch.checkedChanged.connect(lambda _: self._sync_app_cast_ui())
+        self.ac_tablet_switch.checkedChanged.connect(self._on_app_cast_control_changed)
         ac_toggle_row.addWidget(self.ac_tablet_switch)
         ac_toggle_row.addStretch(1)
         sl.addLayout(ac_toggle_row)
@@ -263,7 +264,7 @@ class SettingsPage(QWidget):
         self.ac_res_combo = ComboBox(misc_card)
         for label, val in _EXPLICIT_TIERS:
             self.ac_res_combo.addItem(label, userData=val)
-        self.ac_res_combo.currentIndexChanged.connect(lambda _: self._update_ac_sw_hint())
+        self.ac_res_combo.currentIndexChanged.connect(self._on_app_cast_control_changed)
         ac_tier_row.addWidget(self.ac_res_combo, 1)
 
         ac_tier_row.addWidget(BodyLabel("初始比例:", misc_card))
@@ -272,7 +273,7 @@ class SettingsPage(QWidget):
         self.ac_aspect_combo.addItem("横屏 16:10", userData="16:10")
         self.ac_aspect_combo.addItem("横屏 4:3", userData="4:3")
         self.ac_aspect_combo.addItem("竖屏 9:16", userData="9:16")
-        self.ac_aspect_combo.currentIndexChanged.connect(lambda _: self._update_ac_sw_hint())
+        self.ac_aspect_combo.currentIndexChanged.connect(self._on_app_cast_control_changed)
         ac_tier_row.addWidget(self.ac_aspect_combo, 1)
         sl.addLayout(ac_tier_row)
 
@@ -283,6 +284,7 @@ class SettingsPage(QWidget):
         ac_relaunch_row = QHBoxLayout()
         ac_relaunch_row.addWidget(BodyLabel("流转时重载应用以生效新比例/平板布局 (+)", misc_card))
         self.ac_relaunch_switch = SwitchButton(misc_card)
+        self.ac_relaunch_switch.checkedChanged.connect(self._on_app_cast_control_changed)
         ac_relaunch_row.addWidget(self.ac_relaunch_switch)
         ac_relaunch_row.addStretch(1)
         sl.addLayout(ac_relaunch_row)
@@ -326,26 +328,43 @@ class SettingsPage(QWidget):
                 return
 
     def load_from_settings(self, s: Settings) -> None:
-        self._select_combo_data(self.codec_combo, s.codec)
-        self._select_combo_data(self.res_tier_combo, s.resolution_tier)
-        self.fps_spin.setValue(s.fps)
-        self.bitrate_spin.setValue(s.bitrate_kbps / 1000.0)
-        self._select_combo_data(self.rdp_backend_combo, s.rdp_backend)
-        self.rdp_port_spin.setValue(s.rdp_port)
-        self.rdp_user_edit.setText(s.rdp_username)
-        self.rdp_pass_edit.setText(s.rdp_password)
-        self._select_combo_data(self.ime_combo, s.ime_mode)
-        self._select_combo_data(self.pm_res_combo, s.phone_mirror_resolution)
-        self.pm_bitrate_spin.setValue(s.phone_mirror_bitrate_mbps)
-        self.pm_top_switch.setChecked(s.phone_mirror_always_on_top)
-        self.ac_tablet_switch.setChecked(s.app_cast_tablet_mode)
-        self._select_combo_data(self.ac_res_combo, s.app_cast_resolution)
-        self._select_combo_data(self.ac_aspect_combo, s.app_cast_aspect)
-        self.ac_relaunch_switch.setChecked(s.app_cast_force_relaunch)
-        self._select_combo_data(self.extend_res_combo, s.extend_resolution)
-        self.extend_hz_spin.setValue(s.extend_hz)
-        self.auto_reconnect.setChecked(s.auto_reconnect)
-        self._sync_locks_and_codec()
+        self._loading = True
+        try:
+            self._select_combo_data(self.codec_combo, s.codec)
+            self._select_combo_data(self.res_tier_combo, s.resolution_tier)
+            self.fps_spin.setValue(s.fps)
+            self.bitrate_spin.setValue(s.bitrate_kbps / 1000.0)
+            self._select_combo_data(self.rdp_backend_combo, s.rdp_backend)
+            self.rdp_port_spin.setValue(s.rdp_port)
+            self.rdp_user_edit.setText(s.rdp_username)
+            self.rdp_pass_edit.setText(s.rdp_password)
+            self._select_combo_data(self.ime_combo, s.ime_mode)
+            self._select_combo_data(self.pm_res_combo, s.phone_mirror_resolution)
+            self.pm_bitrate_spin.setValue(s.phone_mirror_bitrate_mbps)
+            self.pm_top_switch.setChecked(s.phone_mirror_always_on_top)
+            self.ac_tablet_switch.setChecked(s.app_cast_tablet_mode)
+            self._select_combo_data(self.ac_res_combo, s.app_cast_resolution)
+            self._select_combo_data(self.ac_aspect_combo, s.app_cast_aspect)
+            self.ac_relaunch_switch.setChecked(s.app_cast_force_relaunch)
+            self._select_combo_data(self.extend_res_combo, s.extend_resolution)
+            self.extend_hz_spin.setValue(s.extend_hz)
+            self.auto_reconnect.setChecked(s.auto_reconnect)
+            self._sync_locks_and_codec()
+        finally:
+            self._loading = False
+
+    def _on_app_cast_control_changed(self, *_args) -> None:
+        """Auto-persist App Continuity switches/combos immediately so switching back
+        to Home never resets unsaved toggles."""
+        self._sync_app_cast_ui()
+        if self._loading or self._running_locked:
+            return
+        s = self._win.settings
+        s.app_cast_tablet_mode = self.ac_tablet_switch.isChecked()
+        s.app_cast_resolution = self.ac_res_combo.currentData() or "1080p"
+        s.app_cast_aspect = self.ac_aspect_combo.currentData() or "16:9"
+        s.app_cast_force_relaunch = self.ac_relaunch_switch.isChecked()
+        s.save()
 
     def set_running_locked(self, locked: bool) -> None:
         """Disable parameters that cannot safely hot-change while a mode is running."""

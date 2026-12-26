@@ -42,6 +42,7 @@ class WsServer(QObject):
     phone_cast_state = Signal(dict)        # {state, w, h, msg, ...}
     phone_cast_requested = Signal(str)     # "scrcpy" | "android_cast"
     inject_fallback = Signal(dict)         # ADB touch/nav fallback when A11y unbound
+    cleanup_android_vd = Signal()          # Android requested force-closing its VirtualDisplay
 
     def __init__(self, port: int = 8765) -> None:
         super().__init__()
@@ -162,6 +163,8 @@ class WsServer(QObject):
                 self.phone_cast_requested.emit(src)
         elif t == "inject_fallback":
             self.inject_fallback.emit(data)
+        elif t == "cleanup_android_vd":
+            self.cleanup_android_vd.emit()
         elif t == "pong":
             pass
         else:

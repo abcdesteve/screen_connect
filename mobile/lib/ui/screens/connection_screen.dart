@@ -24,6 +24,8 @@ class _ConnectionScreenState extends State<ConnectionScreen>
   bool _shareDialogOpen = false;
   String _lastMode = ConnectMode.closed;
   List<String> _shareUnavailable = const [];
+  List<Map<String, dynamic>> _virtualDisplays = const [];
+  bool _closingVd = false;
 
   @override
   void initState() {
@@ -40,6 +42,7 @@ class _ConnectionScreenState extends State<ConnectionScreen>
     session.addListener(_onSessionChanged);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _checkStartupAccessibility();
+      _refreshVirtualDisplays();
     });
   }
 
@@ -47,6 +50,33 @@ class _ConnectionScreenState extends State<ConnectionScreen>
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
       _checkPermissions(promptIfMissing: false);
+      _refreshVirtualDisplays();
+    }
+  }
+
+  Future<void> _refreshVirtualDisplays() async {
+    final list = await InputBridge.listVirtualDisplays();
+    if (mounted) setState(() => _virtualDisplays = list);
+  }
+
+  Future<void> _forceCloseVirtualDisplays() async {
+    if (_closingVd) return;
+    setState(() => _closingVd = true);
+    try {
+      // 1. If connected to PC, also ask PC to stop scrcpy & pkill via ADB
+      if (session.connected) {
+        await session.ws.sendJson({'t': 'cleanup_android_vd'});
+      }
+      // 2. Trigger on-device watchdog kill switch (works completely offline even after unplugging!)
+      final remaining = await InputBridge.forceCloseVirtualDisplays();
+      if (!mounted) return;
+      setState(() => _virtualDisplays = remaining);
+      final msg = remaining.isEmpty
+          ? '已强制关闭所有安卓虚拟屏，侧滑返回手势已恢复'
+          : '仍检测到 ${remaining.length} 个旧版残留虚拟屏（若为旧版启动且已拔线，重插电脑或重启一次手机即可彻底清除）';
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
+    } finally {
+      if (mounted) setState(() => _closingVd = false);
     }
   }
 
@@ -442,6 +472,13 @@ class _ConnectionScreenState extends State<ConnectionScreen>
               const SizedBox(height: 16),
               _IpCard(controller: _ipController, onConnect: _ipConnect),
               const SizedBox(height: 16),
+              _VirtualDisplayCard(
+                displays: _virtualDisplays,
+                busy: _closingVd,
+                onRefresh: _refreshVirtualDisplays,
+                onForceClose: _forceCloseVirtualDisplays,
+              ),
+              const SizedBox(height: 16),
               _PermissionsCard(state: _permState, checking: _checking),
             ],
           );
@@ -746,6 +783,92 @@ class _PermissionsCard extends StatelessWidget {
                     ? const Icon(Icons.check_circle, color: Colors.green)
                     : TextButton(onPressed: open, child: const Text('开启')),
               ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _VirtualDisplayCard extends StatelessWidget {
+  const _VirtualDisplayCard({
+    required this.displays,
+    required this.busy,
+    required this.onRefresh,
+    required this.onForceClose,
+  });
+
+  final List<Map<String, dynamic>> displays;
+  final bool busy;
+  final VoidCallback onRefresh;
+  final VoidCallback onForceClose;
+
+  @override
+  Widget build(BuildContext context) {
+    final hasVd = displays.isNotEmpty;
+    final cs = Theme.of(context).colorScheme;
+    return Card(
+      elevation: 0,
+      color: hasVd ? cs.errorContainer.withValues(alpha: 0.45) : null,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(12),
+        side: BorderSide(color: hasVd ? cs.error : cs.outlineVariant),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Icon(
+                  Icons.connected_tv,
+                  size: 20,
+                  color: hasVd ? cs.error : cs.primary,
+                ),
+                const SizedBox(width: 8),
+                const Expanded(
+                  child: Text(
+                    '安卓虚拟屏管理（应用流转）',
+                    style: TextStyle(fontWeight: FontWeight.w600),
+                  ),
+                ),
+                IconButton(
+                  tooltip: '刷新虚拟屏状态',
+                  icon: const Icon(Icons.refresh, size: 18),
+                  onPressed: busy ? null : onRefresh,
+                ),
+              ],
+            ),
+            const SizedBox(height: 6),
+            Text(
+              hasVd
+                  ? '检测到 ${displays.length} 个活动虚拟屏：'
+                      '${displays.map((d) => "${d['name']}(${d['w']}×${d['h']})").join("、")}'
+                  : '当前无残留虚拟屏（手机侧滑返回手势正常）',
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
+            const SizedBox(height: 10),
+            SizedBox(
+              width: double.infinity,
+              child: FilledButton.tonalIcon(
+                onPressed: busy ? null : onForceClose,
+                style: hasVd
+                    ? FilledButton.styleFrom(
+                        backgroundColor: cs.error,
+                        foregroundColor: cs.onError,
+                      )
+                    : null,
+                icon: busy
+                    ? const SizedBox(
+                        width: 16,
+                        height: 16,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Icon(Icons.power_settings_new, size: 18),
+                label: Text(busy ? '正在强制关闭虚拟屏…' : '强制关闭安卓虚拟屏（恢复侧滑手势）'),
+              ),
+            ),
           ],
         ),
       ),
